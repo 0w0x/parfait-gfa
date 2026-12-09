@@ -163,7 +163,7 @@ impl ParseMessage {
     }
 
     fn formatted(&self) -> String {
-        let (severity, message) = self.get_message();
+        let (severity, message) = self.info();
 
         let header = severity.header();
         let code = severity.body(format!("[parfait-gfa] {:?}", self.code));
@@ -195,270 +195,275 @@ impl ParseMessage {
     // - raw is unused
     // - line number doesn't bubble up
 
-    pub fn get_message(&self) -> (ParseMessageSeverity, String) {
+    /// Severity and description of this message's code.
+    fn info(&self) -> (ParseMessageSeverity, &'static str) {
         match self.code {
             ParseMessageCode::InvalidLine => (
                 ParseMessageSeverity::Error,
-                "failed to parse line".to_string(),
+                "failed to parse line",
             ),
             ParseMessageCode::InvalidOptionalField => (
                 ParseMessageSeverity::Severe,
-                "optional field is not a valid SAM tag".to_string(),
+                "optional field is not a valid SAM tag",
             ),
             ParseMessageCode::InvalidOptionalFieldType => (
                 ParseMessageSeverity::Warn,
-                "optional field type must match /[AifZJHB]/; defaulting value to string".to_string(),
+                "optional field type must match /[AifZJHB]/; defaulting value to string",
             ),
             ParseMessageCode::InvalidOptionalFieldTag => (
                 ParseMessageSeverity::Warn,
-                "optional field tags must match /[A-Za-z][A-Za-z0-9]/".to_string(),
+                "optional field tags must match /[A-Za-z][A-Za-z0-9]/",
             ),
             ParseMessageCode::InvalidOptionalFieldReservedTagType => (
                 ParseMessageSeverity::Warn,
-                "reserved optional field tags must use their correct type defined in the spec".to_string(),
+                "reserved optional field tags must use their correct type defined in the spec",
             ),
             ParseMessageCode::UnexpectedReservedTagType => (
                 ParseMessageSeverity::Warn,
-                "this tag type is not expected in this context".to_string(),
+                "this tag type is not expected in this context",
             ),
             ParseMessageCode::OptionalFieldValueTypeMismatch => (
                 ParseMessageSeverity::Severe,
-                "optional field value cannot be parsed with the given type".to_string(),
+                "optional field value cannot be parsed with the given type",
             ),
             ParseMessageCode::OptionalFieldValueEmpty => (
                 ParseMessageSeverity::Warn,
-                "optional field value is empty".to_string(),
+                "optional field value is empty",
             ),
             ParseMessageCode::DuplicateOptionalField => (
                 ParseMessageSeverity::Severe,
-                "duplicate optional field tag found in the same record; defaulting to last occurrence".to_string(),
+                "duplicate optional field tag found in the same record; defaulting to last occurrence",
             ),
             ParseMessageCode::IOError => (
                 ParseMessageSeverity::Fatal,
-                "an I/O error occurred while reading the file".to_string(),
+                "an I/O error occurred while reading the file",
             ),
             ParseMessageCode::DirectoryError => (
                 ParseMessageSeverity::Fatal,
-                "provided path is a directory".to_string(),
+                "provided path is a directory",
             ),
             ParseMessageCode::UnspecifiedError => (
                 ParseMessageSeverity::Fatal,
-                "an unspecified error occurred".to_string(),
+                "an unspecified error occurred",
             ),
             ParseMessageCode::UnknownLine => (
                 ParseMessageSeverity::Info,
-                "unknown line type encountered".to_string(),
+                "unknown line type encountered",
             ),
             ParseMessageCode::MissingVersionTag => (
                 ParseMessageSeverity::Warn,
-                "missing version tag in the header line; defaulting to v1".to_string(), // TODO: automatically determine version based on records
+                "missing version tag in the header line; defaulting to v1", // TODO: automatically determine version based on records
             ),
             ParseMessageCode::UnknownVersion => (
                 ParseMessageSeverity::Severe,
-                "unknown/unsupported GFA version (expected 1, 1.0, 1.1, 1.2, 2.0, or 2); defaulting to 1.0".to_string(),
+                "unknown/unsupported GFA version (expected 1, 1.0, 1.1, 1.2, 2.0, or 2); defaulting to 1.0",
             ),
             ParseMessageCode::DuplicateHeader => (
                 ParseMessageSeverity::Warn,
-                "duplicate header line found; this is allowed but only the first one will be used".to_string(),
+                "duplicate header line found; this is allowed but only the first one will be used",
             ),
             ParseMessageCode::MissingHeader => (
                 ParseMessageSeverity::Warn,
-                "missing header line; GFA files should ideally start with a header".to_string(),
+                "missing header line; GFA files should ideally start with a header",
             ),
             ParseMessageCode::HeaderNotOnFirstLine => (
                 ParseMessageSeverity::Warn,
-                "header should ideally be on the first line".to_string(),
+                "header should ideally be on the first line",
             ),
             ParseMessageCode::SegmentLengthMismatch => (
                 ParseMessageSeverity::Severe,
-                "segment length tag (LN) does not match the length of the sequence".to_string(),
+                "segment length tag (LN) does not match the length of the sequence",
             ),
             ParseMessageCode::InvalidSequenceLength => (
                 ParseMessageSeverity::Severe,
-                "v2 sequence length could not be parsed; defaulting to the length of the sequence column".to_string(),
+                "v2 sequence length could not be parsed; defaulting to the length of the sequence column",
             ),
             ParseMessageCode::InvalidSequenceRange => (
                 ParseMessageSeverity::Severe,
-                "seq_start must be less than or equal to seq_end".to_string(),
+                "seq_start must be less than or equal to seq_end",
             ),
             ParseMessageCode::NamespaceCollision => (
                 ParseMessageSeverity::Severe,
-                "duplicate record reference found in the same namespace; appending occurrence to reference".to_string(),
+                "duplicate record reference found in the same namespace; appending occurrence to reference",
             ),
             ParseMessageCode::RedundantSegmentLengthTag => (
                 ParseMessageSeverity::Warn,
-                "redundant length tag (LN) in v2 segment; the length column was successfully parsed, so this tag is not needed".to_string(),
+                "redundant length tag (LN) in v2 segment; the length column was successfully parsed, so this tag is not needed",
             ),
             ParseMessageCode::RedundantSegmentLengthTagMismatch => (
                 ParseMessageSeverity::Warn,
-                "redundant length tag (LN) in v2 segment and LN does not match length column; defaulting to v2 length column".to_string(),
+                "redundant length tag (LN) in v2 segment and LN does not match length column; defaulting to v2 length column",
             ),
             ParseMessageCode::InvalidSequence => (
                 ParseMessageSeverity::Severe,
-                "sequence must match * or [!-~]+".to_string(),
+                "sequence must match * or [!-~]+",
             ),
             ParseMessageCode::IndeterminateSegmentLength => (
                 ParseMessageSeverity::Severe,
-                "sequence was not provided (*) and no length tag (LN) was found; defaulting length to 1".to_string(),
+                "sequence was not provided (*) and no length tag (LN) was found; defaulting length to 1",
             ),
             ParseMessageCode::SegmentNotFound => (
                 ParseMessageSeverity::Severe,
-                "referenced segment does not exist within the graph".to_string(),
+                "referenced segment does not exist within the graph",
             ),
             ParseMessageCode::InvalidOrientation => (
                 ParseMessageSeverity::Severe,
-                "orientation must match [+-]; defaulting to +".to_string(),
+                "orientation must match [+-]; defaulting to +",
             ),
             ParseMessageCode::InvalidCIGAR => (
                 ParseMessageSeverity::Severe,
-                "overlap CIGAR string must match /[0-9]+[MIDNSHPX=]/; defaulting to *".to_string(),
+                "overlap CIGAR string must match /[0-9]+[MIDNSHPX=]/; defaulting to *",
             ),
             ParseMessageCode::InvalidJumpDistance => (
                 ParseMessageSeverity::Severe,
-                "jump distance must be a signed integer or omitted; defaulting to *".to_string(),
+                "jump distance must be a signed integer or omitted; defaulting to *",
             ),
             ParseMessageCode::InvalidGapDistance => (
                 ParseMessageSeverity::Severe,
-                "gap distance must be a signed integer; defaulting to 0".to_string(),
+                "gap distance must be a signed integer; defaulting to 0",
             ),
             ParseMessageCode::InvalidShortcut => (
                 ParseMessageSeverity::Severe,
-                "jump shortcut must be either 0 or 1; defaulting to 0".to_string(),
+                "jump shortcut must be either 0 or 1; defaulting to 0",
             ),
             ParseMessageCode::InvalidPosition => (
                 ParseMessageSeverity::Severe,
-                "position must be a non-negative integer; defaulting to 0".to_string(),
+                "position must be a non-negative integer; defaulting to 0",
             ),
             ParseMessageCode::InvalidContainmentPositionRange => (
                 ParseMessageSeverity::Severe,
-                "position is outside the bounds of the segment length".to_string(),
+                "position is outside the bounds of the segment length",
             ),
             ParseMessageCode::SelfContainment => (
                 ParseMessageSeverity::Warn,
-                "encountered a self-containment; a segment cannot contain itself".to_string(),
+                "encountered a self-containment; a segment cannot contain itself",
             ),
             ParseMessageCode::IsolatedSegment => (
                 ParseMessageSeverity::Info,
-                "segment is not referenced by any bridge records".to_string(),
+                "segment is not referenced by any bridge records",
             ),
             ParseMessageCode::DeadEndTip => (
                 ParseMessageSeverity::Info,
-                "segment is a dead-end tip (missing an outgoing or incoming bridge, or both)".to_string(),
+                "segment is a dead-end tip (missing an outgoing or incoming bridge, or both)",
             ),
             ParseMessageCode::SelfBridge => (
                 ParseMessageSeverity::Warn,
-                "bridge connects the segment to itself".to_string(),
+                "bridge connects the segment to itself",
             ),
             ParseMessageCode::PathOverlapLengthMismatch => (
                 ParseMessageSeverity::Severe,
-                "length of overlaps must be one less than segments; all overlaps will be ignored".to_string(),
+                "length of overlaps must be one less than segments; all overlaps will be ignored",
             ),
             ParseMessageCode::InvalidPathStep => (
                 ParseMessageSeverity::Severe,
-                "path step must be a valid segment ID and orientation (e.g. 1+, 2-, 3+); skipping step".to_string(),
+                "path step must be a valid segment ID and orientation (e.g. 1+, 2-, 3+); skipping step",
             ),
             ParseMessageCode::InvalidPathStepOrientation => (
                 ParseMessageSeverity::Severe,
-                "path step orientation must be either + or -; defaulting to +".to_string(),
+                "path step orientation must be either + or -; defaulting to +",
             ),
             ParseMessageCode::LinkNotFound => (
                 ParseMessageSeverity::Severe,
-                "no link found between segments".to_string(),
+                "no link found between segments",
             ),
             ParseMessageCode::BridgeGoesNowhere => (
                 ParseMessageSeverity::Error,
-                "both segments in the bridge do not exist; skipping bridge".to_string(),
+                "both segments in the bridge do not exist; skipping bridge",
             ),
             ParseMessageCode::InvalidHaplotypeIndex => (
                 ParseMessageSeverity::Severe,
-                "haplotype index must be a non-negative integer; defaulting to 0".to_string(),
+                "haplotype index must be a non-negative integer; defaulting to 0",
             ),
             ParseMessageCode::InvalidSequenceStart => (
                 ParseMessageSeverity::Severe,
-                "sequence start must be a non-negative integer or *; defaulting to *".to_string(),
+                "sequence start must be a non-negative integer or *; defaulting to *",
             ),
             ParseMessageCode::InvalidSequenceEnd => (
                 ParseMessageSeverity::Severe,
-                "sequence end must be a non-negative integer or *; defaulting to *".to_string(),
+                "sequence end must be a non-negative integer or *; defaulting to *",
             ),
             ParseMessageCode::OverlappingWalkRange => (
                 ParseMessageSeverity::Warn,
-                "walks with the same sample_id, hap_index, and seq_id must have non-overlapping sequence ranges".to_string(),
+                "walks with the same sample_id, hap_index, and seq_id must have non-overlapping sequence ranges",
             ),
             ParseMessageCode::InvalidWalkStep => (
                 ParseMessageSeverity::Severe,
-                "walk step must be a direction (<|>) followed by a valid segment ID; skipping step".to_string(),
+                "walk step must be a direction (<|>) followed by a valid segment ID; skipping step",
             ),
             ParseMessageCode::InvalidWalk => (
                 ParseMessageSeverity::Error,
-                "could not parse walk steps; skipping walk line".to_string(),
+                "could not parse walk steps; skipping walk line",
             ),
             ParseMessageCode::InvalidPath => (
                 ParseMessageSeverity::Error,
-                "could not parse path steps; skipping path line".to_string(),
+                "could not parse path steps; skipping path line",
             ),
             ParseMessageCode::WalkLinkHasOverlap => (
                 ParseMessageSeverity::Warn,
-                "link connecting two walk steps has an overlap; walks are not intended for graphs with overlaps".to_string(),
+                "link connecting two walk steps has an overlap; walks are not intended for graphs with overlaps",
             ),
             ParseMessageCode::InvalidID => (
                 ParseMessageSeverity::Severe,
-                "IDs must use printable ASCII characters and not be empty; defaulting to line number".to_string(),
+                "IDs must use printable ASCII characters and not be empty; defaulting to line number",
             ),
             ParseMessageCode::InvalidDirectedReference => (
                 ParseMessageSeverity::Error,
-                "directed references must be valid (e.g. 1+ or 2-); skipping entire record".to_string(),
+                "directed references must be valid (e.g. 1+ or 2-); skipping entire record",
             ),
             ParseMessageCode::InvalidExternalReference => (
                 ParseMessageSeverity::Severe,
-                "external reference must be a valid directed reference (e.g. 1+ or 2-)".to_string(),
+                "external reference must be a valid directed reference (e.g. 1+ or 2-)",
             ),
             ParseMessageCode::InvalidIntervalPosition => (
                 ParseMessageSeverity::Error,
-                "v2 interval positions must be signed integers with an optional postfix $; skipping entire record".to_string(),
+                "v2 interval positions must be signed integers with an optional postfix $; skipping entire record",
             ),
             ParseMessageCode::InvalidIntervalPositionRange => (
                 ParseMessageSeverity::Severe,
-                "v2 interval position is out of bounds for the referenced segment".to_string(),
+                "v2 interval position is out of bounds for the referenced segment",
             ),
             ParseMessageCode::InvalidIntervalPositionSentinel => (
                 ParseMessageSeverity::Severe,
-                "when the postfix $ is used, the position must equal the length of the segment".to_string(),
+                "when the postfix $ is used, the position must equal the length of the segment",
             ),
             ParseMessageCode::MissingIntervalPositionSentinel => (
                 ParseMessageSeverity::Severe,
-                "interval position is the last base in the segment, a postfix $ is required".to_string(),
+                "interval position is the last base in the segment, a postfix $ is required",
             ),
             ParseMessageCode::InvalidAlignment => (
                 ParseMessageSeverity::Severe,
-                "alignment must be either CIGAR or Trace; defaulting to *".to_string(),
+                "alignment must be either CIGAR or Trace; defaulting to *",
             ),
             ParseMessageCode::RedundantEdgeIDTag => (
                 ParseMessageSeverity::Warn,
-                "redundant edge_id tag (ID) in v2 edge/gap. the id column was not omitted, so this tag is not needed; ignoring tag".to_string(),
+                "redundant edge_id tag (ID) in v2 edge/gap. the id column was not omitted, so this tag is not needed; ignoring tag",
             ),
             ParseMessageCode::EdgeIDTagUsedInAnonEdge => (
                 ParseMessageSeverity::Warn,
-                "id column was omitted but an edge_id tag was provided; setting id column to the tag value".to_string(),
+                "id column was omitted but an edge_id tag was provided; setting id column to the tag value",
             ),
             ParseMessageCode::InvalidVariance => (
                 ParseMessageSeverity::Severe,
-                "variance must be a signed integer or omitted; defaulting to *".to_string(),
+                "variance must be a signed integer or omitted; defaulting to *",
             ),
             ParseMessageCode::GroupMemberNotFound => (
                 ParseMessageSeverity::Severe,
-                "group member not found in namespace".to_string(),
+                "group member not found in namespace",
             ),
             ParseMessageCode::InvalidGroup => (
                 ParseMessageSeverity::Severe,
-                "could not parse group; skipping group line".to_string(),
+                "could not parse group; skipping group line",
             ),
         }
     }
 
+    pub fn get_message(&self) -> (ParseMessageSeverity, String) {
+        let (severity, message) = self.info();
+        (severity, message.to_string())
+    }
+
     pub fn severity(&self) -> ParseMessageSeverity {
-        let (s, _) = self.get_message();
-        s
+        self.info().0
     }
 }
 

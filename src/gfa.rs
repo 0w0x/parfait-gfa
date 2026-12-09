@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::PathBuf,
 };
 
@@ -11,11 +11,17 @@ use crate::{
     errors::{ParseMessage, ParseMessageCode, ParseMessageSeverity},
     impl_enum_find_accessors,
     line::{
-        containment::Containment, edge::Edge, fragment::Fragment, gap::Gap, header::Header,
-        jump::Jump, link::Link, ordered::OrderedGroup, path::Path, record::GfaRecord,
-        segment::Segment, unordered::UnorderedGroup, walk::Walk,
+        bridge::BridgeType, containment::Containment, edge::Edge, fragment::Fragment, gap::Gap,
+        header::Header, jump::Jump, link::Link, ordered::OrderedGroup, path::Path,
+        record::GfaRecord, segment::Segment, unordered::UnorderedGroup, walk::Walk,
     },
 };
+
+/// Sentinel in [`GfaParser::records_index`] for line numbers without a record.
+const NO_RECORD: u32 = u32::MAX;
+
+/// (sample_id, hap_index, seq_id) of a walk.
+pub(crate) type WalkKey = (String, u32, String);
 
 #[derive(Debug, Default)]
 pub struct GfaParser {
@@ -26,20 +32,19 @@ pub struct GfaParser {
     pub trace: Option<String>,
 
     namespace: HashMap<String, u32>,
-    records_index: HashMap<usize, usize>,
+    /// line number -> index into `records` ([`NO_RECORD`] if the line has no record).
+    /// Line numbers are dense (file lines, then ghosts/added records), so a `Vec` beats a map.
+    records_index: Vec<u32>,
     namespace_index: HashMap<String, usize>,
+    /// (start, end, line_no) of every walk with a known range, used to find overlapping walks.
+    pub(crate) walk_ranges: HashMap<WalkKey, Vec<(u32, u32, usize)>>,
     max_lines: usize,
 }
 
 impl GfaParser {
     /// Creates a new GFA parser
     pub fn new() -> Self {
-        Self {
-            namespace_index: HashMap::new(),
-            tag_names: HashSet::new(),
-            records_index: HashMap::new(),
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// Parses the GFA file at the given path with [`ParseOptions`].
@@ -77,8 +82,10 @@ impl GfaParser {
             return Err(self.messages.clone());
         }
 
-        let file = match File::open(&path_buf) {
-            Ok(f) => BufReader::new(f),
+        // read the whole file into one buffer and borrow lines from it,
+        // rather than allocating a String per line
+        let data = match std::fs::read(&path_buf) {
+            Ok(d) => d,
             Err(_) => {
                 self.messages.push(ParseMessage::new(
                     0,
@@ -89,26 +96,32 @@ impl GfaParser {
             }
         };
 
-        let mut raw_lines: Vec<(usize, String)> = Vec::new();
-        let mut line_no = 1;
+        let data = data.strip_suffix(b"\n").unwrap_or(&data);
+        let mut raw_lines: Vec<(usize, &str)> = Vec::new();
+        let mut line_count = 0;
 
-        for line in file.lines() {
-            match line {
-                Ok(l) => raw_lines.push((line_no, l)),
-                Err(_) => self.messages.push(ParseMessage::new(
-                    line_no,
-                    ParseMessageCode::IOError,
-                    "(unable to read line)".into(),
-                )),
+        if !data.is_empty() {
+            for (i, line) in data.split(|&b| b == b'\n').enumerate() {
+                let line_no = i + 1;
+                line_count = line_no;
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+
+                match std::str::from_utf8(line) {
+                    Ok(l) => raw_lines.push((line_no, l)),
+                    Err(_) => self.messages.push(ParseMessage::new(
+                        line_no,
+                        ParseMessageCode::IOError,
+                        "(unable to read line)".into(),
+                    )),
+                }
             }
-            line_no += 1;
         }
 
-        self.max_lines = raw_lines.len();
+        self.max_lines = line_count;
 
-        // TODO: is there a better way to preallocate?
         self.records.reserve(raw_lines.len());
-        self.namespace_index = HashMap::with_capacity(raw_lines.len());
+        self.records_index.reserve(line_count + 1);
+        self.namespace_index.reserve(raw_lines.len());
 
         // pass 0: parse headers
         // pass 1: parse segments
@@ -116,7 +129,7 @@ impl GfaParser {
         // pass 3: parse trails (paths/walks/groups)
 
         for pass in 0..4 {
-            for &(idx, ref line) in &raw_lines {
+            for &(idx, line) in &raw_lines {
                 if matches!(line.as_bytes(), [] | [b'#', ..]) {
                     continue;
                 }
@@ -146,9 +159,9 @@ impl GfaParser {
                     self.messages.push(ParseMessage::new(
                         idx,
                         ParseMessageCode::InvalidLine,
-                        line.clone(),
+                        line.to_owned(),
                     ));
-                    
+
                     continue;
                 }
 
@@ -157,7 +170,7 @@ impl GfaParser {
                 // my implementation is bad and ugly but it will take forever to refactor properly
 
                 let (parsed_line, errs) =
-                    GfaRecord::parse_line((self, line.as_str(), idx, options));
+                    GfaRecord::parse_line((self, line, idx, options));
 
                 self.push_record_and_update_index(parsed_line);
 
@@ -333,141 +346,61 @@ impl GfaParser {
         self.records.iter().find_map(GfaRecord::as_header)
     }
 
-    /// Checks to see if a valid step exists between two segments.
-    pub fn is_step_valid(
-        &mut self,
-        line_no: usize,
-        from_segment_name: &str,
-        to_segment_name: &str,
+    /// Finds a bridge of one of `kinds` that connects the step `from` -> `to`, where
+    /// `from` and `to` are indices into [`GfaParser::records`] of two segments.
+    ///
+    /// A bridge `A+ -> B+` also connects `B- -> A-` (its reverse complement), so both
+    /// directions are checked.
+    pub(crate) fn find_step_bridge(
+        &self,
+        from: usize,
         from_orientation: bool,
+        to: usize,
         to_orientation: bool,
-        allow_links: bool,
-        allow_jumps: bool,
-        allow_edges: bool,
-        allow_gaps: bool,
-        report_overlaps: bool,
-    ) -> bool {
-        let from_segment = &self.find_segment_with_name(from_segment_name);
-        if from_segment.is_none() {
-            return false;
-        }
+        kinds: &[BridgeType],
+    ) -> Option<&GfaRecord> {
+        let from_seg = self.records.get(from)?.as_segment()?;
+        let to_seg = self.records.get(to)?.as_segment()?;
 
-        let mut from_segment_outgoing_bridges = vec![];
+        self.find_bridge(from_seg, from_orientation, &to_seg.name, to_orientation, kinds)
+            .or_else(|| {
+                self.find_bridge(to_seg, !to_orientation, &from_seg.name, !from_orientation, kinds)
+            })
+    }
 
-        if allow_links {
-            from_segment_outgoing_bridges.extend(match from_segment {
-                Some(seg) => seg.outgoing_links.clone(),
-                None => Vec::new(),
-            });
-        }
-
-        if allow_jumps {
-            from_segment_outgoing_bridges.extend(match from_segment {
-                Some(seg) => seg.outgoing_jumps.clone(),
-                None => Vec::new(),
-            });
-        }
-
-        if allow_edges {
-            from_segment_outgoing_bridges.extend(match from_segment {
-                Some(seg) => seg.outgoing_edges.clone(),
-                None => Vec::new(),
-            });
-        }
-
-        if allow_gaps {
-            from_segment_outgoing_bridges.extend(match from_segment {
-                Some(seg) => seg.outgoing_gaps.clone(),
-                None => Vec::new(),
-            });
-        }
-
-        let to_segment = &self.find_segment_with_name(to_segment_name);
-        if to_segment.is_none() {
-            return false;
-        }
-
-        // Iterate over outgoing links of the from segment
-        for bridge_idx in from_segment_outgoing_bridges {
-            let bridge = &self.find_record_mut(bridge_idx);
-            if bridge.is_none() {
-                continue;
-            }
-
-            let bridge = bridge.as_ref().unwrap();
-
-            let bridge_to_segment = match bridge {
-                GfaRecord::Link(link) => link.to_segment.clone(),
-                GfaRecord::Jump(jump) => jump.to_segment.clone(),
-                GfaRecord::Edge(edge) => edge.to.reference.clone(),
-                GfaRecord::Gap(gap) => gap.to.reference.clone(),
-                _ => continue, // skip if not a bridge
-            };
-
-            // Check if the link goes to the correct segment
-            if bridge_to_segment != to_segment_name {
-                continue;
-            }
-
-            let bridge_from_orientation = match bridge {
-                GfaRecord::Link(link) => link.from_orientation,
-                GfaRecord::Jump(jump) => jump.from_orientation,
-                GfaRecord::Edge(edge) => edge.from.direction,
-                GfaRecord::Gap(gap) => gap.from.direction,
-                _ => continue, // skip if not a bridge
-            };
-
-            let bridge_to_orientation = match bridge {
-                GfaRecord::Link(link) => link.to_orientation,
-                GfaRecord::Jump(jump) => jump.to_orientation,
-                GfaRecord::Edge(edge) => edge.to.direction,
-                GfaRecord::Gap(gap) => gap.to.direction,
-                _ => continue, // skip if not a bridge
-            };
-
-            // Check if the orientations are correct
-            if bridge_from_orientation != from_orientation
-                || bridge_to_orientation != to_orientation
-            {
-                continue;
-            }
-
-            if report_overlaps
-                && !(matches!(bridge, GfaRecord::Jump(_)) || matches!(bridge, GfaRecord::Gap(_)))
-            {
-                // if the link overlap is 0M, let it slide
-                if (matches!(bridge, GfaRecord::Link(_))
-                    && bridge.as_link().unwrap().overlap == "0M")
-                {
-                    return true;
-                }
-
-                let overlap = match bridge {
-                    GfaRecord::Link(link) => link.overlap.clone(),
-                    GfaRecord::Edge(edge) => {
-                        format!("{} | {}", edge.from_interval, edge.to_interval)
-                    }
-                    _ => continue, // unreachable
+    /// Finds an outgoing bridge of one of `kinds` that goes exactly from `from` to the segment named `to`
+    /// in the given orientations. Reverse complements are not considered; see [`GfaParser::find_step_bridge`].
+    pub(crate) fn find_bridge(
+        &self,
+        from: &Segment,
+        from_orientation: bool,
+        to: &str,
+        to_orientation: bool,
+        kinds: &[BridgeType],
+    ) -> Option<&GfaRecord> {
+        kinds
+            .iter()
+            .flat_map(|kind| match kind {
+                BridgeType::Link => from.outgoing_links.as_slice(),
+                BridgeType::Jump => from.outgoing_jumps.as_slice(),
+                BridgeType::Edge => from.outgoing_edges.as_slice(),
+                BridgeType::Gap => from.outgoing_gaps.as_slice(),
+                BridgeType::Containment => &[],
+            })
+            .filter_map(|&line_no| self.find_record(line_no))
+            .find(|bridge| {
+                let (bridge_to, bridge_from_orientation, bridge_to_orientation) = match bridge {
+                    GfaRecord::Link(l) => (&l.to_segment, l.from_orientation, l.to_orientation),
+                    GfaRecord::Jump(j) => (&j.to_segment, j.from_orientation, j.to_orientation),
+                    GfaRecord::Edge(e) => (&e.to.reference, e.from.direction, e.to.direction),
+                    GfaRecord::Gap(g) => (&g.to.reference, g.from.direction, g.to.direction),
+                    _ => return false,
                 };
 
-                let _ = &self.messages.push(ParseMessage::new(
-                    line_no,
-                    ParseMessageCode::WalkLinkHasOverlap,
-                    format!(
-                        "{}{} -> {}{} with overlap: {}",
-                        from_segment_name,
-                        if from_orientation { "+" } else { "-" },
-                        to_segment_name,
-                        if to_orientation { "+" } else { "-" },
-                        overlap,
-                    ),
-                ));
-            }
-
-            return true;
-        }
-
-        false // no valid step found
+                bridge_from_orientation == from_orientation
+                    && bridge_to_orientation == to_orientation
+                    && bridge_to == to
+            })
     }
 
     /// Creates a new segment marked as a ghost.
@@ -478,27 +411,18 @@ impl GfaParser {
         let reference = self.ensure_name_unique(line_no, segment_name);
 
         new_seg.line_no = line_no;
-        new_seg.name = reference.clone();
+        new_seg.name = reference;
         new_seg.tags.add_flag("ghost");
 
-        self.namespace_index
-            .insert(reference.clone(), self.records.len());
-
-        self.records_index
-            .insert(new_seg.line_no, self.records.len());
-
-        self.records.push(GfaRecord::Segment(new_seg));
+        self.push_record_and_update_index(Some(GfaRecord::Segment(new_seg)));
 
         self.records
             .last()
-            .and_then(|r| match r {
-                GfaRecord::Segment(s) => Some(s),
-                _ => None,
-            })
+            .and_then(GfaRecord::as_segment)
             .unwrap()
     }
 
-    /// Creates a new link marked as a ghost.
+    /// Creates a new link marked as a ghost, registered on the segments it connects.
     pub fn create_ghost_link(
         &mut self,
         from_segment: String,
@@ -507,26 +431,32 @@ impl GfaParser {
         to_orientation: bool,
         overlap: String,
     ) -> &Link {
-        let mut new_link = Link::default();
-        new_link.line_no = self.get_available_line_no();
-        new_link.from_segment = from_segment;
-        new_link.from_orientation = from_orientation;
-        new_link.to_segment = to_segment;
-        new_link.to_orientation = to_orientation;
-        new_link.overlap = overlap;
+        let line_no = self.get_available_line_no();
+
+        if let Some(from) = self.find_segment_with_name(&from_segment) {
+            from.outgoing_links.push(line_no);
+        }
+
+        if let Some(to) = self.find_segment_with_name(&to_segment) {
+            to.incoming_links.push(line_no);
+        }
+
+        let mut new_link = Link {
+            line_no,
+            from_segment,
+            from_orientation,
+            to_segment,
+            to_orientation,
+            overlap,
+            ..Link::default()
+        };
         new_link.tags.add_flag("ghost");
 
-        self.records_index
-            .insert(new_link.line_no, self.records.len());
-
-        self.records.push(GfaRecord::Link(new_link.clone()));
+        self.push_record_and_update_index(Some(GfaRecord::Link(new_link)));
 
         self.records
             .last()
-            .and_then(|r| match r {
-                GfaRecord::Link(l) => Some(l),
-                _ => None,
-            })
+            .and_then(GfaRecord::as_link)
             .unwrap()
     }
 
@@ -623,10 +553,30 @@ impl GfaParser {
                 _ => {}
             }
 
-            self.records_index
-                .insert(record.line_no(), self.records.len());
+            let line_no = record.line_no();
+            if line_no >= self.records_index.len() {
+                self.records_index.resize(line_no + 1, NO_RECORD);
+            }
+            self.records_index[line_no] = self.records.len() as u32;
+
             self.records.push(record);
         }
+    }
+
+    /// Index into [`GfaParser::records`] of the record on line `line_no`.
+    #[inline]
+    pub(crate) fn record_idx(&self, line_no: usize) -> Option<usize> {
+        match self.records_index.get(line_no) {
+            Some(&idx) if idx != NO_RECORD => Some(idx as usize),
+            _ => None,
+        }
+    }
+
+    /// Index into [`GfaParser::records`] of the segment called `name`.
+    #[inline]
+    pub(crate) fn segment_idx_with_name(&self, name: &str) -> Option<usize> {
+        let idx = *self.namespace_index.get(name)?;
+        self.records[idx].as_segment().map(|_| idx)
     }
 
     fn get_available_line_no(&mut self) -> usize {
@@ -796,13 +746,12 @@ impl_enum_find_accessors! {
 
 impl GfaParser {
     pub fn find_record(&self, line_no: usize) -> Option<&GfaRecord> {
-        let idx = self.records_index.get(&line_no)?;
-        self.records.get(*idx)
+        self.records.get(self.record_idx(line_no)?)
     }
 
     pub fn find_record_mut(&mut self, line_no: usize) -> Option<&mut GfaRecord> {
-        let idx = self.records_index.get(&line_no)?;
-        self.records.get_mut(*idx)
+        let idx = self.record_idx(line_no)?;
+        self.records.get_mut(idx)
     }
 
     pub fn find_segment_with_name(&mut self, name: &str) -> Option<&mut Segment> {

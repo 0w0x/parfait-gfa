@@ -1,4 +1,7 @@
 use crate::gfa::GFAVersion;
+use crate::line::bridge::BridgeType;
+use crate::line::record::GfaRecord;
+use crate::gfa::MissingBridgeOptions;
 use crate::gfa::MissingSegmentOptions;
 use crate::gfa::ParseOptions;
 use crate::line::utils::build_gfa_line;
@@ -54,13 +57,16 @@ impl Path {
             return (None, errors);
         }
 
-        let name = &gfa.ensure_name_unique(n, parts[1].to_string());
+        let name = gfa.ensure_name_unique(n, parts[1].to_string());
 
         let steps_str = parts[2].split([',', ';']).collect::<Vec<&str>>();
         let mut overlaps_str = parts[3].split(",").collect::<Vec<&str>>();
 
         let mut steps: Vec<Step> = Vec::with_capacity(steps_str.len());
         let mut overlaps: Vec<String> = Vec::with_capacity(steps_str.len());
+        // (index into gfa.records, orientation) of the segment used by each step in steps_str,
+        // or None if the step was skipped or its segment is missing
+        let mut step_segments: Vec<Option<(usize, bool)>> = vec![None; steps_str.len()];
 
         let use_overlaps = if parts[3] == "*" {    
             // no overlaps provided
@@ -78,13 +84,10 @@ impl Path {
             true
         };
 
-        let mut prev_step = None::<Step>;
-        let mut step_idx: isize = -1;
+        let mut prev_step: Option<(usize, bool)> = None;
 
         // parse each step in the path
-        for path_step in &steps_str {
-            step_idx += 1;
-
+        for (step_idx, path_step) in steps_str.iter().enumerate() {
             // shortest path step is 2 characters (A+)
             if path_step.len() < 2 {
                 errors.push(ParseMessage::new(
@@ -96,140 +99,131 @@ impl Path {
             }
 
             let (segment, orientation) = if let Some(s) = path_step.strip_suffix('+') {
-                (s.to_string(), true)
+                (s, true)
             } else if let Some(s) = path_step.strip_suffix('-') {
-                (s.to_string(), false)
+                (s, false)
             } else {
                 errors.push(ParseMessage::new(
                     n,
                     ParseMessageCode::InvalidPathStepOrientation,
                     path_step.to_string(),
                 ));
-                (path_step.to_string(), true)
+                (*path_step, true)
             };
 
             // we store the real overlap and set it to @
             // if everything checks out, we will replace it later
             let real_overlap = if use_overlaps {
-                overlaps_str.get(step_idx as usize).unwrap_or(&"@")
+                overlaps_str.get(step_idx).unwrap_or(&"@")
             } else {
                 "@"
             };
 
-            if use_overlaps && (step_idx as usize) < overlaps_str.len() {
-                overlaps_str[step_idx as usize] = "@";
+            if use_overlaps && step_idx < overlaps_str.len() {
+                overlaps_str[step_idx] = "@";
             }
 
             if segment.is_empty() {
                 continue;
             }
 
-            let mut graph_segment_opt = gfa.find_segment_with_name(&segment);
-            
-            if graph_segment_opt.is_none() {
-                errors.push(ParseMessage::new(
-                    n,
-                    ParseMessageCode::SegmentNotFound,
-                    segment.to_owned(),
-                ));
-
-                if options.handle_missing_segment == MissingSegmentOptions::HardSkip {
+            let graph_segment = match gfa.segment_idx_with_name(segment) {
+                Some(idx) => Some(idx),
+                None => {
                     errors.push(ParseMessage::new(
                         n,
-                        ParseMessageCode::InvalidPath,
+                        ParseMessageCode::SegmentNotFound,
                         segment.to_owned(),
                     ));
-                    return (None, errors);
+
+                    match options.handle_missing_segment {
+                        MissingSegmentOptions::HardSkip => {
+                            errors.push(ParseMessage::new(
+                                n,
+                                ParseMessageCode::InvalidPath,
+                                segment.to_owned(),
+                            ));
+                            return (None, errors);
+                        }
+                        MissingSegmentOptions::CreateGhost => {
+                            gfa.create_ghost_segment(segment.to_owned());
+                            Some(gfa.records.len() - 1)
+                        }
+                        MissingSegmentOptions::SoftSkip => continue,
+                        MissingSegmentOptions::Ignore => None,
+                    }
                 }
-
-                if options.handle_missing_segment == MissingSegmentOptions::CreateGhost {
-                    gfa.create_ghost_segment(segment.to_string());
-                    graph_segment_opt = gfa.find_segment_with_name(&segment);
-                }
-
-                if options.handle_missing_segment == MissingSegmentOptions::SoftSkip {
-                    continue;
-                }
-            }
-
-            let graph_segment = graph_segment_opt.unwrap();
-            let segment_line_no = graph_segment.line_no as u32;
-            let curr_step_incoming_links = graph_segment.incoming_links.clone();
-
-            let curr_step = Step {
-                segment_id: segment_line_no,
-                orientation,
             };
 
-            // check to see if a link exists to connect them together
-            if prev_step.is_none() {
-                prev_step = Some(curr_step);
-            } else {
-                let prev_step_orientation = prev_step.clone().unwrap().orientation;
+            let curr_step = graph_segment.map(|idx| (idx, orientation));
 
-                let curr_step_segment_name = graph_segment.name.clone();
-                let prev_step_segment = gfa
-                    .find_segment_mut(prev_step.clone().unwrap().segment_id as usize)
-                    .map(|s| s.name.clone());
+            // check that a link (or jump) connects this step to the previous one
+            if let (Some((prev_idx, prev_orientation)), Some(curr_idx)) = (prev_step, graph_segment) {
+                let kinds = [BridgeType::Link, BridgeType::Jump];
 
-                if prev_step_segment.is_none() {
-                    continue; // already reported in previous iteration
-                }
+                let found_link = gfa
+                    .find_step_bridge(prev_idx, prev_orientation, curr_idx, orientation, &kinds)
+                    .is_some()
+                    // an "implicit" link is A+ -> B+ when the path step is A- -> B-
+                    // (exact direction only: with reverse complements any link between A and B would count)
+                    || (options.allow_implicit_links && {
+                        let prev = gfa.records[prev_idx].as_segment().expect("prev_step holds a segment");
+                        let curr = gfa.records[curr_idx].as_segment().expect("graph_segment holds a segment");
+                        gfa.find_bridge(prev, !orientation, &curr.name, !prev_orientation, &kinds).is_some()
+                    });
 
-                let prev_step_segment_name = prev_step_segment.unwrap();
+                if !found_link {
+                    let segment_name = |idx: usize| {
+                        gfa.records[idx].as_segment().map_or(String::new(), |s| s.name.clone())
+                    };
+                    let (prev_name, curr_name) = (segment_name(prev_idx), segment_name(curr_idx));
 
-                let mut found_link_between_segments = false;
-                let mut found_implicit_link_between_segments = false;
-
-                for link_no in curr_step_incoming_links.iter() {
-                    let link = gfa
-                        .find_link_mut(*link_no)
-                        .expect("incoming_links is managed by segment.rs");
-
-                    if link.from_segment == prev_step_segment_name
-                        && link.to_segment == curr_step_segment_name
-                        && prev_step_orientation == link.from_orientation
-                        && curr_step.orientation == link.to_orientation
-                    {
-                        // alles ist güt
-                        found_link_between_segments = true;
-                    }
-
-                    if link.from_segment == prev_step_segment_name
-                        && link.to_segment == curr_step_segment_name
-                        && prev_step_orientation == !(link.to_orientation)
-                        && curr_step.orientation == !(link.from_orientation)
-                    {
-                        // check if the user cares about these
-                        found_implicit_link_between_segments = true;
-                    }
-                }
-
-                if !found_link_between_segments && (found_implicit_link_between_segments && !options.allow_implicit_links) {
                     errors.push(ParseMessage::new(
                         n,
                         ParseMessageCode::LinkNotFound,
                         format!(
                             "path step: {}{} -> {}{}",
-                            prev_step_segment_name,
-                            if prev_step_orientation { "+" } else { "-" },
-                            curr_step_segment_name,
-                            if curr_step.orientation { "+" } else { "-" }
-                        ).to_string(),
+                            prev_name,
+                            if prev_orientation { "+" } else { "-" },
+                            curr_name,
+                            if orientation { "+" } else { "-" }
+                        ),
                     ));
-                }
 
-                prev_step = Some(curr_step.clone());
+                    match options.handle_missing_bridge {
+                        MissingBridgeOptions::HardSkip => {
+                            errors.push(ParseMessage::new(
+                                n,
+                                ParseMessageCode::InvalidPath,
+                                name,
+                            ));
+                            return (None, errors);
+                        }
+                        MissingBridgeOptions::CreateGhostLink => {
+                            gfa.create_ghost_link(
+                                prev_name,
+                                prev_orientation,
+                                curr_name,
+                                orientation,
+                                "*".to_string(),
+                            );
+                        }
+                        MissingBridgeOptions::Ignore => {}
+                    }
+                }
             }
+
+            prev_step = curr_step;
+            step_segments[step_idx] = curr_step;
 
             // if we have a valid overlap, we store it
             // the @ marks it to be skipped when we process the overlaps
-            if use_overlaps && (step_idx as usize) < overlaps_str.len() {
-                overlaps_str[step_idx as usize] = real_overlap;
+            if use_overlaps && step_idx < overlaps_str.len() {
+                overlaps_str[step_idx] = real_overlap;
             }
 
             steps.push(Step {
-                segment_id: segment_line_no,
+                segment_id: graph_segment.map_or(0, |idx| gfa.records[idx].line_no() as u32),
                 orientation,
             });
         }
@@ -257,50 +251,20 @@ impl Path {
 
                 // if overlap is *, we substitute it with the link overlap if possible
                 if *overlap == "*" && options.substitute_path_overlaps {
-                    if overlaps_str.get(step_index + 1) == Some(&"@") {
-                        // if the next overlap is @, the segment might not exist
-                        // skip this overlap just in case
-                        break;
-                    }
+                    let link_overlap = match (step_segments[step_index], step_segments.get(step_index + 1)) {
+                        (Some((from, from_orientation)), Some(&Some((to, to_orientation)))) => {
+                            let to_name = &gfa.records[to].as_segment().expect("step_segments holds segments").name;
+                            let from = gfa.records[from].as_segment().expect("step_segments holds segments");
 
-                    // if CIGAR is *, we use the link CIGAR
-                    let step_segment_current_str = steps_str
-                        .get(step_index)
-                        .expect("overlaps_str.len should be 1 less than steps_str.len")
-                        .trim_end_matches(['+', '-']);
+                            // reverse complement links are not used here: their CIGAR would need reversing
+                            gfa.find_bridge(from, from_orientation, to_name, to_orientation, &[BridgeType::Link])
+                                .and_then(GfaRecord::as_link)
+                                .map(|link| link.overlap.clone())
+                        }
+                        _ => None,
+                    };
 
-                    let step_segment_current = &gfa
-                        .find_segment_with_name(step_segment_current_str)
-                        .expect("already checked segment exists");
-
-                    let step_segment_next_str = steps_str
-                        .get(step_index + 1)
-                        .expect("overlaps_str.len should be 1 less than steps_str.len")
-                        .trim_end_matches(['+', '-']);
-
-                    let outgoing_links = step_segment_current.outgoing_links.clone();
-
-                    let candidate_link_no = outgoing_links.iter().copied().find(|&link_no| {
-                        let link = &gfa
-                            .find_link_mut(link_no)
-                            .expect("outgoing_links is managed by segment.rs");
-
-                        link.to_segment == step_segment_next_str
-                            && link.from_orientation == steps_str[step_index].ends_with("+")
-                            && link.to_orientation == steps_str[step_index + 1].ends_with("+")
-                    });
-
-                    if candidate_link_no.is_none() {
-                        break;
-                    }
-
-                    let link_to_next = &gfa.find_link_mut(candidate_link_no.unwrap());
-
-                    if link_to_next.is_none() {
-                        break;
-                    }
-
-                    overlaps.push(link_to_next.as_ref().unwrap().overlap.to_string());
+                    overlaps.push(link_overlap.unwrap_or_else(|| "*".to_string()));
                     continue;
                 }
 
@@ -313,9 +277,9 @@ impl Path {
             Some(Self {
                 line_no: n,
                 raw: raw.to_owned(),
-                tags: map.clone(),
+                tags: std::mem::take(map),
 
-                name: name.to_string(),
+                name,
                 steps,
                 overlaps,
             }),
@@ -352,7 +316,71 @@ impl Path {
 
 #[cfg(test)]
 mod tests {
-    use crate::{errors::ParseMessageSeverity, gfa::{GfaParser, ParseOptions}};
+    use crate::{errors::{ParseMessageCode, ParseMessageSeverity}, gfa::{GfaParser, MissingBridgeOptions, ParseOptions}};
+
+    fn parse_lines(lines: &[&str], options: &ParseOptions) -> GfaParser {
+        let mut gfa = GfaParser::new();
+        for line in lines {
+            let _ = gfa.add_line(line, options);
+        }
+        gfa
+    }
+
+    fn link_not_found(gfa: &GfaParser) -> usize {
+        gfa.messages.iter().filter(|m| m.code == ParseMessageCode::LinkNotFound).count()
+    }
+
+    const GRAPH: [&str; 3] = ["S\ta\t*", "S\tb\t*", "L\ta\t+\tb\t+\t0M"];
+
+    fn with_graph(path: &'static str) -> Vec<&'static str> {
+        GRAPH.iter().copied().chain([path]).collect()
+    }
+
+    #[test]
+    fn linked_steps_are_valid() {
+        // direct and reverse complement (a+ -> b+ == b- -> a-)
+        for path in ["P\tp\ta+,b+\t*", "P\tp\tb-,a-\t*"] {
+            let gfa = parse_lines(&with_graph(path), &ParseOptions::default());
+            assert_eq!(link_not_found(&gfa), 0, "{path}");
+            assert_eq!(gfa.links().count(), 1, "{path}");
+        }
+    }
+
+    #[test]
+    fn missing_link_is_reported() {
+        let gfa = parse_lines(&with_graph("P\tp\tb+,a+\t*"), &ParseOptions::default());
+
+        assert_eq!(link_not_found(&gfa), 1);
+        assert_eq!(gfa.links().count(), 2, "a ghost link should be created");
+        assert_eq!(gfa.paths().next().unwrap().steps.len(), 2);
+    }
+
+    #[test]
+    fn missing_link_hard_skip() {
+        let options = ParseOptions {
+            handle_missing_bridge: MissingBridgeOptions::HardSkip,
+            ..ParseOptions::default()
+        };
+        let mut gfa = parse_lines(&GRAPH, &options);
+        let errors = gfa.add_line("P\tp\tb+,a+\t*", &options).expect_err("path should be skipped");
+
+        assert!(errors.iter().any(|e| e.code == ParseMessageCode::LinkNotFound));
+        assert_eq!(gfa.paths().count(), 0);
+    }
+
+    #[test]
+    fn implicit_links() {
+        // a- -> b- is only satisfied by the a+ -> b+ link when implicit links are allowed
+        let gfa = parse_lines(&with_graph("P\tp\ta-,b-\t*"), &ParseOptions::default());
+        assert_eq!(link_not_found(&gfa), 0);
+
+        let options = ParseOptions {
+            allow_implicit_links: false,
+            ..ParseOptions::default()
+        };
+        let gfa = parse_lines(&with_graph("P\tp\ta-,b-\t*"), &options);
+        assert_eq!(link_not_found(&gfa), 1);
+    }
 
     #[test]
     fn test_working_path() {

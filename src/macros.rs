@@ -9,13 +9,13 @@ macro_rules! impl_enum_find_accessors {
                 paste::paste! {
                     #[inline]
                     pub fn [<find_ $variant>](&self, line_no: usize) -> Option<&$Type> {
-                        let idx = *self.records_index.get(&line_no)?;
+                        let idx = self.record_idx(line_no)?;
                         self.records.get(idx).and_then(GfaRecord::[<as_ $variant>])
                     }
 
                     #[inline]
                     pub fn [<find_ $variant _mut>](&mut self, line_no: usize) -> Option<&mut $Type> {
-                        let idx = *self.records_index.get(&line_no)?;
+                        let idx = self.record_idx(line_no)?;
                         self.records.get_mut(idx).and_then(GfaRecord::[<as_mut_ $variant>])
                     }
                 }

@@ -1,4 +1,4 @@
-mod bridge;
+pub(crate) mod bridge;
 pub mod containment;
 pub mod fragment;
 pub mod header;

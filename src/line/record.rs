@@ -109,7 +109,9 @@ impl GfaRecord {
 
         // keep note of all tag names encountered
         for tag in tags.iter() {
-            gfa.tag_names.insert(tag.tag.clone());
+            if !gfa.tag_names.contains(&tag.tag) {
+                gfa.tag_names.insert(tag.tag.clone());
+            }
         }
 
         let mut tag_map: TagMap = TagMap::from_vec(tags);
