@@ -11,7 +11,7 @@ parfait-gfa path/to/file.gfa
 ``` 
 
 ## example (crate)
-```rust
+```rust,no_run
 use parfait_gfa::gfa::{GfaParser, ParseOptions, GFAVersion};
 use parfait_gfa::optional_field::OptionalFieldValue;
 
@@ -36,9 +36,8 @@ let _ = gfa.write_to_file("file_with_ab_tags.gfa", GFAVersion::V2);
 
 ## missing features
 - groups cannot be derived into paths (they are still are parsed/validated)
-- jump connections in walks are ignored, any valid link/jump is accepted
+- paths dont distinguish between link (,) and jump (;) separators
 - optional field tags that use JSON are parsed as strings
-- path/walk parsing isn't very efficient and may be slow on large files
 - error messages are missing context in most cases
 
 ## licence
