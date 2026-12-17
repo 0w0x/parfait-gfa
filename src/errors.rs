@@ -112,6 +112,8 @@ pub enum ParseMessageCode {
     InvalidVariance,
     GroupMemberNotFound,
     InvalidGroup,
+    InvalidGroupMember,
+    GroupCycle,
 }
 
 impl std::fmt::Display for ParseMessageCode {
@@ -232,7 +234,7 @@ impl ParseMessage {
             ),
             ParseMessageCode::DuplicateOptionalField => (
                 ParseMessageSeverity::Severe,
-                "duplicate optional field tag found in the same record; defaulting to last occurrence",
+                "duplicate optional field tag found in the same record; only the first one is kept",
             ),
             ParseMessageCode::IOError => (
                 ParseMessageSeverity::Fatal,
@@ -252,15 +254,15 @@ impl ParseMessage {
             ),
             ParseMessageCode::MissingVersionTag => (
                 ParseMessageSeverity::Warn,
-                "missing version tag in the header line; defaulting to v1", // TODO: automatically determine version based on records
+                "no header has a version tag (VN); the version was worked out from the records"
             ),
             ParseMessageCode::UnknownVersion => (
                 ParseMessageSeverity::Severe,
-                "unknown/unsupported GFA version (expected 1, 1.0, 1.1, 1.2, 2.0, or 2); defaulting to 1.0",
+                "unknown/unsupported GFA version (expected 1, 1.0, 1.1, 1.2, 2.0, or 2); using the version that the records look like",
             ),
             ParseMessageCode::DuplicateHeader => (
-                ParseMessageSeverity::Warn,
-                "duplicate header line found; this is allowed but only the first one will be used",
+                ParseMessageSeverity::Info,
+                "more than one header line found; this is allowed, and the version is moved to the first one",
             ),
             ParseMessageCode::MissingHeader => (
                 ParseMessageSeverity::Warn,
@@ -453,6 +455,14 @@ impl ParseMessage {
             ParseMessageCode::InvalidGroup => (
                 ParseMessageSeverity::Severe,
                 "could not parse group; skipping group line",
+            ),
+            ParseMessageCode::InvalidGroupMember => (
+                ParseMessageSeverity::Severe,
+                "ordered groups can only contain segments, edges and other ordered groups",
+            ),
+            ParseMessageCode::GroupCycle => (
+                ParseMessageSeverity::Severe,
+                "group contains itself, either directly or through another group",
             ),
         }
     }

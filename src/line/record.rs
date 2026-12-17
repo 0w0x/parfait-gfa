@@ -147,6 +147,24 @@ impl GfaRecord {
         (record, record_errors)
     }
 
+    /// The part of the file that this record is written to: headers, segments, bridges, then trails.
+    pub fn section(&self) -> usize {
+        match self {
+            GfaRecord::Header(_) => 0,
+            GfaRecord::Segment(_) => 1,
+            GfaRecord::Link(_)
+            | GfaRecord::Jump(_)
+            | GfaRecord::Containment(_)
+            | GfaRecord::Fragment(_)
+            | GfaRecord::Edge(_)
+            | GfaRecord::Gap(_) => 2,
+            GfaRecord::Path(_)
+            | GfaRecord::Walk(_)
+            | GfaRecord::OrderedGroup(_)
+            | GfaRecord::UnorderedGroup(_) => 3,
+        }
+    }
+
     // TODO: make this a macro if it gets too unwieldy
 
     pub fn line_no(&self) -> usize {

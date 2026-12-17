@@ -57,7 +57,7 @@ impl Path {
             return (None, errors);
         }
 
-        let name = gfa.ensure_name_unique(n, parts[1].to_string());
+        let name = gfa.ensure_path_name_unique(n, parts[1].to_string());
 
         let steps_str = parts[2].split([',', ';']).collect::<Vec<&str>>();
         let mut overlaps_str = parts[3].split(",").collect::<Vec<&str>>();
@@ -293,23 +293,49 @@ impl Path {
 
     fn to_raw_line_v1(&self, gfa: &GfaParser) -> String {
         let name = self.name.as_str();
-        let steps = self
-            .steps
-            .iter()
-            .map(|s| {
-                let seg_name = gfa
-                    .find_segment(s.segment_id as usize)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                format!("{}{}", seg_name, if s.orientation { "+" } else { "-" })
-            })
-            .collect::<Vec<String>>()
-            .join(",");
+        let mut steps = String::new();
 
-            let overlaps = self.overlaps.join(",");
+        for (i, step) in self.steps.iter().enumerate() {
+            if i > 0 {
+                steps.push(if is_jump(gfa, &self.steps[i - 1], step) { ';' } else { ',' });
+            }
+            if let Some(segment) = gfa.find_segment(step.segment_id as usize) {
+                steps.push_str(&segment.name);
+            }
+            steps.push(if step.orientation { '+' } else { '-' });
+        }
+
+        let overlaps = if self.overlaps.is_empty() {
+            "*".to_string()
+        } else {
+            self.overlaps.join(",")
+        };
 
         build_gfa_line('P', &[name, &steps, &overlaps], &self.tags)
     }
+}
+
+/// Whether two steps are only connected by a jump, which v1.2 paths write as `a+;b+`.
+fn is_jump(gfa: &GfaParser, from: &Step, to: &Step) -> bool {
+    let (Some(from_idx), Some(to_idx)) = (
+        gfa.record_idx(from.segment_id as usize),
+        gfa.record_idx(to.segment_id as usize),
+    ) else {
+        return false;
+    };
+
+    // most segments don't have any jumps
+    if !gfa.records[from_idx].as_segment().is_some_and(|s| {
+        !s.outgoing_jumps.is_empty() || !s.incoming_jumps.is_empty()
+    }) {
+        return false;
+    }
+
+    let connected_by = |kind| {
+        gfa.find_step_bridge(from_idx, from.orientation, to_idx, to.orientation, &[kind])
+            .is_some()
+    };
+    connected_by(BridgeType::Jump) && !connected_by(BridgeType::Link)
 }
 
 

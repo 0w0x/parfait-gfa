@@ -8,7 +8,7 @@ use crate::line::bridge::BridgeParts;
 use crate::line::bridge::BridgeType;
 use crate::line::utils::DirectedReference;
 use crate::line::utils::build_gfa_line;
-use crate::line::utils::is_valid_name;
+use crate::line::utils::is_valid_v2_id;
 use crate::line::utils::parse_directed_reference;
 use crate::optional_field::OptionalFieldValue;
 use crate::optional_field::TagMap;
@@ -121,7 +121,7 @@ impl Gap {
 
         gap_id = gap_id
             .and_then(|id| {
-                if is_valid_name(&id) {
+                if is_valid_v2_id(&id) {
                     return Some(id);
                 }
                 errors.push(ParseMessage::new(n, ParseMessageCode::InvalidID, id.to_owned()));
@@ -181,16 +181,16 @@ impl Gap {
         let mut new_tags = self.tags.clone();
 
         if self.id.is_some() && !new_tags.contains("ID") {
-            new_tags.0.insert(
-                "ID".to_string(),
+            new_tags.add_tag(
+                "ID",
                 OptionalFieldValue::String(self.id.clone().unwrap()),
             );
         }
 
         if self.variance.is_some() && !new_tags.contains("VA") {
-            new_tags.0.insert(
-                "VA".to_string(),
-                OptionalFieldValue::Int(self.variance.unwrap()),
+            new_tags.add_tag(
+                "VA",
+                OptionalFieldValue::Int(self.variance.unwrap() as i64),
             );
         }
 
@@ -201,9 +201,9 @@ impl Gap {
         let record_type = if is_v1_0 { 'L' } else { 'J' };
         let fifth_column = if is_v1_0 {
             if !new_tags.contains("VA") {
-                new_tags.0.insert(
-                    "DI".to_string(),
-                    OptionalFieldValue::Int(self.distance),
+                new_tags.add_tag(
+                "DI",
+                    OptionalFieldValue::Int(self.distance as i64),
                 );
             }
 

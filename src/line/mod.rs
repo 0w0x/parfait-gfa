@@ -14,3 +14,4 @@ pub mod gap;
 mod group;
 pub mod unordered;
 pub mod ordered;
+pub mod other;

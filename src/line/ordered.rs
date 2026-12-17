@@ -1,10 +1,11 @@
 use crate::errors::ParseMessage;
+use crate::errors::ParseMessageCode;
 use crate::gfa::GFAVersion;
 use crate::gfa::GfaParser;
 use crate::gfa::ParseOptions;
-use crate::line::group::parse_generic_group;
-use crate::line::group::GroupParts;
-use crate::line::group::GroupType;
+use crate::line::group::check_group_member;
+use crate::line::group::parse_group_name;
+use crate::line::utils::DirectedReference;
 use crate::line::utils::build_gfa_line;
 use crate::optional_field::TagMap;
 
@@ -14,8 +15,9 @@ pub struct OrderedGroup {
     pub raw: String,
     pub tags: TagMap,
 
-    pub name: String,
-    pub members: Vec<String>,
+    /// None if the group is anonymous (`*`)
+    pub name: Option<String>,
+    pub members: Vec<DirectedReference>,
 }
 
 pub static REQ_COLUMNS_ORDERED: usize = 3;
@@ -31,31 +33,41 @@ impl OrderedGroup {
             &ParseOptions,
         ),
     ) -> (Option<Self>, Vec<ParseMessage>) {
-        let (ordered_as_group, errors) = parse_generic_group(
-            gfa,
-            GroupParts {
-                group_type: GroupType::OrderedGroup,
-                name: parts[1],
-                members: parts[2],
-            },
-            n,
-            options,
-        );
+        let mut errors = vec![];
+        let name = parse_group_name(gfa, parts[1], n, &mut errors);
 
-        if ordered_as_group.is_none() {
-            return (None, errors);
+        let mut members = vec![];
+        for member in parts[2].split_ascii_whitespace() {
+            let (name, direction) = match member.strip_suffix(['+', '-']) {
+                Some(name) => (name, member.ends_with('+')),
+                None => {
+                    errors.push(ParseMessage::new(
+                        n,
+                        ParseMessageCode::InvalidPathStepOrientation,
+                        member.to_owned(),
+                    ));
+                    (member, true)
+                }
+            };
+
+            if !check_group_member(gfa, name, n, options, &mut errors) {
+                return (None, errors);
+            }
+
+            members.push(DirectedReference {
+                reference: name.to_owned(),
+                direction,
+            });
         }
-
-        let ordered = ordered_as_group.unwrap();
 
         (
             Some(Self {
                 line_no: n,
                 raw: raw.to_owned(),
-                tags: map.clone(),
+                tags: std::mem::take(map),
 
-                name: ordered.name,
-                members: ordered.members,
+                name,
+                members,
             }),
             errors,
         )
@@ -74,8 +86,8 @@ impl OrderedGroup {
     }
 
     fn to_raw_line_v2(&self) -> String {
-        let members_str = self.members.join(" ");
-        let parts = vec![self.name.as_str(), members_str.as_str()];
-        build_gfa_line('U', &parts, &self.tags)
+        let name = self.name.as_deref().unwrap_or("*");
+        let members: Vec<String> = self.members.iter().map(|m| m.to_string()).collect();
+        build_gfa_line('O', &[name, &members.join(" ")], &self.tags)
     }
 }

@@ -2,6 +2,8 @@ use crate::gfa::GFAVersion;
 use crate::gfa::ParseOptions;
 use crate::line::record::GfaRecord;
 use crate::line::utils::build_gfa_line;
+use crate::optional_field::FieldType;
+use crate::optional_field::OptionalField;
 use crate::optional_field::OptionalFieldValue;
 use crate::errors::ParseMessageCode;
 use crate::errors::ParseMessage;
@@ -24,7 +26,11 @@ impl Header {
         Self {
             line_no: 0,
             raw: String::new(),
-            tags: TagMap::default(),
+            tags: TagMap::from_vec(vec![OptionalField {
+                tag: "VN".to_string(),
+                type_: FieldType::String,
+                value: OptionalFieldValue::String("1.0".to_string()),
+            }]),
             version: "1.0".to_string().into(),
         }
     }
@@ -47,53 +53,33 @@ impl Header {
             ));
         }
 
-        let valid_versions = ["1", "1.0", "1.1", "1.2", "2", "2.0"];
+        let declared = map.get::<String>("VN");
 
-        // if VN tag exists, check if it's valid
-        if map.contains("VN")
-            && !map
-                .get::<String>("VN")
-                .map_or(false, |v| valid_versions.contains(&v.as_str()))
-        {
-            errors.push(ParseMessage::new(
+        match declared.clone().map(GFAVersion::from) {
+            Some(GFAVersion::Unknown) => errors.push(ParseMessage::new(
                 n,
                 ParseMessageCode::UnknownVersion,
-                raw.to_owned(),
-            ));
-
-            // default VN to 1.0
-            map.0.insert(
-                "VN".to_string(),
-                OptionalFieldValue::String("1.0".to_string()),
-            );
+                declared.unwrap_or_default(),
+            )),
+            Some(version) if !is_duplicate_header => gfa.version = version,
+            _ => {}
         }
 
-        if map.get::<String>("VN").is_none() {
-            // check if VN tag is present, all GFA files need a version tag
-            // (actually in V2, they're optional, but nobody needs to know that)
-            errors.push(ParseMessage::new(
-                n,
-                ParseMessageCode::MissingVersionTag,
-                raw.to_owned(),
-            ));
-
-            // default to 1.0 if VN is missing
-            // TODO: infer version from file instead of defaulting
-            map.0.insert(
-                "VN".to_string(),
-                OptionalFieldValue::String("1.0".to_string()),
-            );
-        }
-
-        if !is_duplicate_header {
-            gfa.version = map
-                .get::<String>("VN")
-                .expect("already ensured VN tag")
-                .into();
-
-            if map.contains("TS") {
-                gfa.trace = map.get::<String>("TS");
+        if is_duplicate_header {
+            // the version always goes on the first header
+            map.remove_tag("VN");
+        } else {
+            // GfaParser::parse has already worked out the version of a file that doesn't declare
+            // one, so this is only for lines that are added by hand
+            if gfa.version == GFAVersion::Unknown {
+                gfa.version = GFAVersion::V1;
             }
+
+            map.add_tag("VN", OptionalFieldValue::String(gfa.version.to_string()));
+        }
+
+        if let Some(spacing) = map.get::<i32>("TS") {
+            gfa.trace = Some(spacing);
         }
 
         (
@@ -101,29 +87,20 @@ impl Header {
                 line_no: n,
                 raw: raw.to_owned(),
                 tags: map.clone(),
-                version: map.get("VN"),
+                version: Some(gfa.version.to_string()),
             }),
             errors,
         )
     }
 
     pub fn to_raw_line(&self, version: GFAVersion) -> String {
-        self.to_raw_line_v1(version)
-    }
+        let mut tags = self.tags.clone();
 
-    fn to_raw_line_v1(&self, version: GFAVersion) -> String {
-        let mut tag_clone: TagMap = self.tags.clone();
-        
-        tag_clone.0.insert(
-            "VN".to_string(),
-            OptionalFieldValue::String(version.to_string()),
-        );
+        // only the first header has a version
+        if tags.contains("VN") {
+            tags.add_tag("VN", OptionalFieldValue::String(version.to_string()));
+        }
 
-        build_gfa_line(
-            'H',
-            &[],
-            &tag_clone,
-        )
+        build_gfa_line('H', &[], &tags)
     }
 }
-

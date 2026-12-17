@@ -167,7 +167,7 @@ pub fn parse_generic_bridge(
                     ));
                 } else {
                     let uid = gfa.ensure_name_unique(n, edge_id);
-                    map.0.insert("ID".into(), OptionalFieldValue::String(uid));
+                    map.add_tag("ID", OptionalFieldValue::String(uid));
                 }
             }
         }

@@ -11,7 +11,7 @@ use crate::line::utils::Alignment;
 use crate::line::utils::DirectedReference;
 use crate::line::utils::Interval;
 use crate::line::utils::deduce_alignment;
-use crate::line::utils::is_valid_name;
+use crate::line::utils::is_valid_v2_id;
 use crate::line::utils::parse_directed_reference;
 use crate::line::utils::parse_interval;
 use crate::optional_field::OptionalFieldValue;
@@ -124,7 +124,7 @@ impl Edge {
 
         edge_id = edge_id
             .and_then(|id| {
-                if is_valid_name(&id) {
+                if is_valid_v2_id(&id) {
                     return Some(id);
                 }
                 errors.push(ParseMessage::new(n, ParseMessageCode::InvalidID, id.to_owned()));
@@ -184,8 +184,8 @@ impl Edge {
         let mut new_tags = self.tags.clone();
 
         if self.id.is_some() && !new_tags.contains("ID") {
-            new_tags.0.insert(
-                "ID".to_string(),
+            new_tags.add_tag(
+                "ID",
                 OptionalFieldValue::String(self.id.clone().unwrap()),
             );
         }
@@ -193,8 +193,8 @@ impl Edge {
         let overlap = if self.alignment.is_some() {
             match self.alignment.as_ref().unwrap() {
                 Alignment::Trace(trace) => {
-                    new_tags.0.insert(
-                        "TS".to_string(),
+                    new_tags.add_tag(
+                "TS",
                         OptionalFieldValue::String(trace.to_string()),
                     );
                     "*".to_string()

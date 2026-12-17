@@ -4,7 +4,7 @@ use crate::gfa::GFAVersion;
 use crate::gfa::GfaParser;
 use crate::line::utils::build_gfa_line;
 use crate::line::utils::is_valid_name;
-use crate::optional_field::OptionalFieldValue;
+use crate::line::utils::is_valid_v2_id;
 use crate::optional_field::TagMap;
 
 #[derive(Debug, Clone)]
@@ -70,7 +70,9 @@ impl Segment {
     ) -> (Option<Self>, Vec<ParseMessage>) {
         let mut errors = vec![];
 
-        if !is_valid_name(parts[1]) {
+        let is_valid = if gfa.version == GFAVersion::V2 { is_valid_v2_id } else { is_valid_name };
+
+        if !is_valid(parts[1]) {
             errors.push(ParseMessage::new(
                 n,
                 ParseMessageCode::InvalidID,
@@ -157,15 +159,9 @@ impl Segment {
             }
         }
 
-        if !options.store_sequences {
-            // if we're not storing sequences and there's no LN tag,
-            // then create one from the sequence length
-            if ln_tag.is_none() && version != GFAVersion::V2 && sequence != "*" {
-                map.0.insert(
-                    "LN".to_string(),
-                    OptionalFieldValue::Int(sequence.len() as i32),
-                );
-            }
+        // the length can't be worked out later if the sequence isn't stored
+        if !options.store_sequences && ln_tag.is_none() && length.is_none() && sequence != "*" {
+            length = Some(sequence.len() as i32);
         }
 
         (
@@ -200,7 +196,7 @@ impl Segment {
 
     pub fn get_length(&self) -> i32 {
         // priority for length:
-        // 1. v2 length column
+        // 1. v2 length column, or the length of a sequence that wasn't stored
         // 2. LN tag
         // 3. sequence length (if not *)
         // otherwise, 0

@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use crate::{
     errors::{ParseMessage, ParseMessageCode},
     line::segment::Segment,
@@ -48,6 +50,7 @@ impl std::fmt::Display for Interval {
     }
 }
 
+/// Checks a v1 name. See [`is_valid_v2_id`] for v2.
 pub fn is_valid_name(name: &str) -> bool {
     // A valid name must:
     // - use printable ASCII characters
@@ -62,6 +65,11 @@ pub fn is_valid_name(name: &str) -> bool {
         && !name.contains("-,")
         && !name.starts_with('*')
         && !name.starts_with('=')
+}
+
+/// v2 IDs can be any printable characters, other than a lone `*` which means "no ID".
+pub fn is_valid_v2_id(id: &str) -> bool {
+    !id.is_empty() && id != "*" && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
 #[inline]
@@ -119,7 +127,7 @@ pub fn parse_directed_reference(reference: &str) -> Result<DirectedReference, Pa
     };
 
     let name = &reference[..reference.len() - 1];
-    if !is_valid_name(name) {
+    if !is_valid_v2_id(name) {
         return Err(ParseMessage::new(
             0,
             ParseMessageCode::InvalidDirectedReference,
@@ -326,13 +334,8 @@ pub fn build_gfa_line(record_type: char, columns: &[&str], tags: &TagMap) -> Str
         line.push('\t');
         line.push_str(col);
     }
-    tags.0.iter().for_each(|(tag, value)| {
-        line.push('\t');
-        line.push_str(tag);
-        line.push(':');
-        line.push(value.get_field_type().get_char());
-        line.push(':');
-        line.push_str(value.to_string().as_str());
-    });
+    for field in tags.iter() {
+        let _ = write!(line, "\t{field}");
+    }
     line
 }

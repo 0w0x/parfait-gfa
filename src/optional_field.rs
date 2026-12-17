@@ -1,15 +1,19 @@
 use crate::errors::{ParseMessage, ParseMessageCode};
-use std::{collections::HashMap, convert::TryFrom};
+use std::convert::TryFrom;
 
-#[derive(Debug, Clone)]
+/// The value of an optional field.
+///
+/// Floats, byte arrays and number arrays hold their text exactly as it was written, so that saving
+/// a file doesn't reformat them. [`TagMap::get`] converts them to numbers.
+#[derive(Debug, Clone, PartialEq)]
 pub enum OptionalFieldValue {
-    Char(char),                            // A
-    Int(i32),                              // i
-    Float(f32),                            // f
-    String(String),                        // Z
-    Json(String),                          // J
-    ByteArray(Vec<u8>),                    // H
-    NumberArray(Vec<OptionalFieldNumber>), // B
+    Char(char),          // A
+    Int(i64),            // i
+    Float(String),       // f
+    String(String),      // Z
+    Json(String),        // J
+    ByteArray(String),   // H
+    NumberArray(String), // B
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +43,19 @@ impl TryFrom<&OptionalFieldValue> for i32 {
 
     fn try_from(v: &OptionalFieldValue) -> Result<Self, Self::Error> {
         match v {
+            OptionalFieldValue::Int(i) => {
+                i32::try_from(*i).map_err(|_| ParseMessageCode::OptionalFieldValueTypeMismatch)
+            }
+            _ => Err(ParseMessageCode::OptionalFieldValueTypeMismatch),
+        }
+    }
+}
+
+impl TryFrom<&OptionalFieldValue> for i64 {
+    type Error = ParseMessageCode;
+
+    fn try_from(v: &OptionalFieldValue) -> Result<Self, Self::Error> {
+        match v {
             OptionalFieldValue::Int(i) => Ok(*i),
             _ => Err(ParseMessageCode::OptionalFieldValueTypeMismatch),
         }
@@ -50,7 +67,9 @@ impl TryFrom<&OptionalFieldValue> for f32 {
 
     fn try_from(v: &OptionalFieldValue) -> Result<Self, Self::Error> {
         match v {
-            OptionalFieldValue::Float(f) => Ok(*f),
+            OptionalFieldValue::Float(f) => f
+                .parse()
+                .map_err(|_| ParseMessageCode::OptionalFieldValueTypeMismatch),
             _ => Err(ParseMessageCode::OptionalFieldValueTypeMismatch),
         }
     }
@@ -72,7 +91,7 @@ impl TryFrom<&OptionalFieldValue> for Vec<u8> {
     type Error = ParseMessageCode;
     fn try_from(v: &OptionalFieldValue) -> Result<Self, Self::Error> {
         match v {
-            OptionalFieldValue::ByteArray(b) => Ok(b.clone()),
+            OptionalFieldValue::ByteArray(b) => Ok(b.as_bytes().to_vec()),
             _ => Err(ParseMessageCode::OptionalFieldValueTypeMismatch),
         }
     }
@@ -82,7 +101,8 @@ impl TryFrom<&OptionalFieldValue> for Vec<OptionalFieldNumber> {
     type Error = ParseMessageCode;
     fn try_from(v: &OptionalFieldValue) -> Result<Self, Self::Error> {
         match v {
-            OptionalFieldValue::NumberArray(arr) => Ok(arr.clone()),
+            OptionalFieldValue::NumberArray(arr) => parse_number_array(arr)
+                .map_err(|_| ParseMessageCode::OptionalFieldValueTypeMismatch),
             _ => Err(ParseMessageCode::OptionalFieldValueTypeMismatch),
         }
     }
@@ -124,11 +144,11 @@ impl std::fmt::Display for OptionalFieldValue {
         match self {
             OptionalFieldValue::Char(c) => write!(f, "{c}"),
             OptionalFieldValue::Int(i) => write!(f, "{i}"),
-            OptionalFieldValue::Float(float) => write!(f, "{float}"),
-            OptionalFieldValue::String(s) => write!(f, "{s}"),
-            OptionalFieldValue::Json(j) => write!(f, "{j}"),
-            OptionalFieldValue::ByteArray(b) => write!(f, "{b:?}"),
-            OptionalFieldValue::NumberArray(arr) => write!(f, "{arr:?}"),
+            OptionalFieldValue::Float(text)
+            | OptionalFieldValue::String(text)
+            | OptionalFieldValue::Json(text)
+            | OptionalFieldValue::ByteArray(text)
+            | OptionalFieldValue::NumberArray(text) => f.write_str(text),
         }
     }
 }
@@ -158,11 +178,53 @@ pub enum OptionalFieldNumber {
     Float32(f32), // f
 }
 
-#[derive(Debug)]
+/// Reads a `B` value: a letter for the number type, then comma-separated numbers (e.g. `i,1,2`).
+/// Arrays without the letter are read too. Fails with the first part that isn't valid.
+fn parse_number_array(text: &str) -> Result<Vec<OptionalFieldNumber>, &str> {
+    let mut parts = text.split(',').peekable();
+
+    let subtype = match parts.peek() {
+        Some(&p @ ("c" | "C" | "s" | "S" | "i" | "I" | "f")) => {
+            parts.next();
+            p
+        }
+        _ => "",
+    };
+
+    parts
+        .map(|part| {
+            let number = match subtype {
+                "c" => part.parse().ok().map(OptionalFieldNumber::Int8),
+                "C" => part.parse().ok().map(OptionalFieldNumber::UInt8),
+                "s" => part.parse().ok().map(OptionalFieldNumber::Int16),
+                "S" => part.parse().ok().map(OptionalFieldNumber::UInt16),
+                "i" => part.parse().ok().map(OptionalFieldNumber::Int32),
+                "I" => part.parse().ok().map(OptionalFieldNumber::UInt32),
+                "f" => part.parse().ok().map(OptionalFieldNumber::Float32),
+                _ => part
+                    .parse()
+                    .ok()
+                    .map(OptionalFieldNumber::Int32)
+                    .or_else(|| part.parse().ok().map(OptionalFieldNumber::Float32)),
+            };
+            number.ok_or(part)
+        })
+        .collect()
+}
+
+/// An optional field. If the text doesn't match `type_` (e.g. `xx:i:abc`), `value` is an
+/// [`OptionalFieldValue::String`] so that the field can still be written back as it was.
+#[derive(Debug, Clone, PartialEq)]
 pub struct OptionalField {
     pub tag: String,
     pub type_: FieldType,
     pub value: OptionalFieldValue,
+}
+
+impl std::fmt::Display for OptionalField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}:{}", self.tag, self.type_.get_char(), self.value)
+    }
 }
 
 struct ReservedField {
@@ -178,7 +240,7 @@ fn get_reserved_field(tag: &str) -> Option<&'static ReservedField> {
         }),
         "TS" => Some(&ReservedField {
             type_: FieldType::Int,
-            allowed_records: &[&'H'],
+            allowed_records: &[&'H', &'E', &'F', &'G'],
         }),
         "LN" => Some(&ReservedField {
             type_: FieldType::Int,
@@ -251,82 +313,54 @@ fn check_optional_field_tag_context(
     }
 }
 
+/// Reads an optional field's value. Text that doesn't match the type is reported and kept as a string.
 pub fn parse_optional_field_value(
     line: usize,
     ftype: FieldType,
     value: &str,
-) -> (Option<OptionalFieldValue>, Vec<ParseMessage>) {
-    let mut errors = Vec::new();
+) -> (OptionalFieldValue, Vec<ParseMessage>) {
+    let text = || value.to_string();
 
     if value.is_empty() {
-        errors.push(ParseMessage {
-            line,
-            code: ParseMessageCode::OptionalFieldValueEmpty,
-            offender: "".to_string(),
-        });
-        return (None, errors);
+        let error = ParseMessage::new(line, ParseMessageCode::OptionalFieldValueEmpty, text());
+        return (OptionalFieldValue::String(text()), vec![error]);
     }
 
-    let result = match ftype {
+    let parsed = match ftype {
         FieldType::Char => {
-            if value.chars().count() == 1 {
-                Some(OptionalFieldValue::Char(value.chars().next().unwrap()))
-            } else {
-                errors.push(ParseMessage {
-                    line,
-                    code: ParseMessageCode::OptionalFieldValueTypeMismatch,
-                    offender: value.to_string(),
-                });
-                None
+            let mut chars = value.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Ok(OptionalFieldValue::Char(c)),
+                _ => Err(value),
             }
         }
-        FieldType::Int => match value.parse::<i32>() {
-            Ok(v) => Some(OptionalFieldValue::Int(v)),
-            Err(_) => {
-                errors.push(ParseMessage {
-                    line,
-                    code: ParseMessageCode::OptionalFieldValueTypeMismatch,
-                    offender: value.to_string(),
-                });
-                None
-            }
-        },
-        FieldType::Float => match value.parse::<f32>() {
-            Ok(v) => Some(OptionalFieldValue::Float(v)),
-            Err(_) => {
-                errors.push(ParseMessage {
-                    line,
-                    code: ParseMessageCode::OptionalFieldValueTypeMismatch,
-                    offender: value.to_string(),
-                });
-                None
-            }
-        },
-        FieldType::String => Some(OptionalFieldValue::String(value.to_string())),
-        FieldType::Json => Some(OptionalFieldValue::Json(value.to_string())), // TODO: handle JSON?
-        FieldType::ByteArray => Some(OptionalFieldValue::ByteArray(value.as_bytes().to_vec())),
+        FieldType::Int => value
+            .parse()
+            .map(OptionalFieldValue::Int)
+            .map_err(|_| value),
+        FieldType::Float => value
+            .parse::<f32>()
+            .map(|_| OptionalFieldValue::Float(text()))
+            .map_err(|_| value),
+        FieldType::String => Ok(OptionalFieldValue::String(text())),
+        FieldType::Json => Ok(OptionalFieldValue::Json(text())), // TODO: handle JSON?
+        FieldType::ByteArray => Ok(OptionalFieldValue::ByteArray(text())),
         FieldType::NumberArray => {
-            let mut nums = Vec::new();
-
-            for chunk in value.split(',') {
-                if let Ok(i) = chunk.parse::<i32>() {
-                    nums.push(OptionalFieldNumber::Int32(i));
-                } else if let Ok(f) = chunk.parse::<f32>() {
-                    nums.push(OptionalFieldNumber::Float32(f));
-                } else {
-                    errors.push(ParseMessage {
-                        line,
-                        code: ParseMessageCode::OptionalFieldValueTypeMismatch,
-                        offender: chunk.to_string(),
-                    });
-                }
-            }
-
-            Some(OptionalFieldValue::NumberArray(nums))
+            parse_number_array(value).map(|_| OptionalFieldValue::NumberArray(text()))
         }
     };
 
-    (result, errors)
+    match parsed {
+        Ok(value) => (value, vec![]),
+        Err(offender) => (
+            OptionalFieldValue::String(text()),
+            vec![ParseMessage::new(
+                line,
+                ParseMessageCode::OptionalFieldValueTypeMismatch,
+                offender.to_string(),
+            )],
+        ),
+    }
 }
 
 pub fn collect_optional_fields(
@@ -334,9 +368,8 @@ pub fn collect_optional_fields(
     record_type: &str,
     fields: &[&str],
 ) -> (Vec<OptionalField>, Vec<ParseMessage>) {
-    let mut optional_fields = Vec::new();
+    let mut optional_fields: Vec<OptionalField> = Vec::with_capacity(fields.len());
     let mut errors = Vec::new();
-    let mut used_tags = Vec::new();
 
     let record_type_char = record_type.chars().next().unwrap_or(' ');
 
@@ -344,14 +377,13 @@ pub fn collect_optional_fields(
     for field in fields {
         let (parsed_field, field_errors) = parse_optional_field(line, &record_type_char, field);
         if let Some(f) = parsed_field {
-            if used_tags.contains(&f.tag) { // TODO: benchmark against a hashset, should be faster
+            if optional_fields.iter().any(|other| other.tag == f.tag) {
                 errors.push(ParseMessage {
                     line,
                     code: ParseMessageCode::DuplicateOptionalField,
                     offender: f.tag.clone(),
                 });
             } else {
-                used_tags.push(f.tag.clone());
                 optional_fields.push(f);
             }
         }
@@ -444,91 +476,88 @@ fn parse_optional_field(
     }
 
     // parse the value based on the type
-    let (value_opt, mut val_errs) = parse_optional_field_value(line, ftype, value);
-    errors.append(&mut val_errs);
+    let (value, val_errs) = parse_optional_field_value(line, ftype, value);
+    errors.extend(val_errs);
 
-    if let Some(value) = value_opt {
-        let field = OptionalField {
-            tag: tag.to_string(),
-            type_: ftype,
-            value,
-        };
-        (Some(field), errors)
-    } else {
-        (None, errors)
-    }
+    let field = OptionalField {
+        tag: tag.to_string(),
+        type_: ftype,
+        value,
+    };
+    (Some(field), errors)
 }
 
+/// A record's optional fields
 #[derive(Debug, Clone, Default)]
-pub struct TagMap(pub HashMap<String, OptionalFieldValue>);
+pub struct TagMap(Vec<OptionalField>);
 
 impl TagMap {
     pub fn new() -> Self {
-        Self(HashMap::new())
+        Self::default()
     }
 
     #[inline]
     pub fn from_vec(tags: Vec<OptionalField>) -> Self {
-        let mut map = HashMap::with_capacity(tags.len());
-        for t in tags {
-            map.insert(t.tag, t.value);
-        }
-        Self(map)
+        Self(tags)
     }
 
-    // creates a Vec<OptionalField> from the TagMap
-    pub fn to_vec(&self) -> Vec<OptionalField> {
-        self.0
-            .iter()
-            .map(|(k, v)| OptionalField {
-                tag: k.clone(),
-                type_: v.get_field_type(),
-                value: v.clone(),
-            })
-            .collect()
+    pub fn iter(&self) -> std::slice::Iter<'_, OptionalField> {
+        self.0.iter()
     }
 
     pub fn get<T>(&self, key: &str) -> Option<T>
     where
         T: for<'a> TryFrom<&'a OptionalFieldValue>,
     {
-        self.0.get(key).and_then(|v| T::try_from(v).ok())
+        self.0
+            .iter()
+            .find(|f| f.tag == key)
+            .and_then(|f| T::try_from(&f.value).ok())
     }
 
     #[inline]
     pub fn contains(&self, key: &str) -> bool {
-        self.0.contains_key(key)
+        self.0.iter().any(|f| f.tag == key)
     }
 
-    // uses the PF tag to store data as space delimited strings
+    /// Flags are stored in the `PF` tag as space delimited strings
     // TODO: could the tag name be an option?
     pub fn add_flag(&mut self, flag: &str) {
-        if let Some(value) = self.0.get_mut("PF") {
-            if let OptionalFieldValue::String(flags) = value {
-                if !flags.split_whitespace().any(|f| f == flag) {
-                    flags.push_str(&format!(" {flag}"));
-                }
-            }
-        } else {
-            self.0.insert("PF".to_string(), OptionalFieldValue::String(flag.to_string()));
+        if self.has_flag(flag) {
+            return;
         }
+
+        let flags = match self.get::<String>("PF") {
+            Some(flags) => format!("{flags} {flag}"),
+            None => flag.to_string(),
+        };
+        self.add_tag("PF", OptionalFieldValue::String(flags));
     }
 
     pub fn has_flag(&self, flag: &str) -> bool {
-        if let Some(value) = self.0.get("PF") {
-            if let OptionalFieldValue::String(flags) = value {
-                return flags.split_whitespace().any(|f| f == flag);
-            }
-        }
-        false
+        self.get::<String>("PF")
+            .is_some_and(|flags| flags.split_whitespace().any(|f| f == flag))
     }
 
+    /// Sets a tag. An existing tag keeps its place, a new one goes last.
     pub fn add_tag(&mut self, tag: &str, value: OptionalFieldValue) {
-        self.0.insert(tag.to_string(), value);
+        self.add_field(OptionalField {
+            tag: tag.to_string(),
+            type_: value.get_field_type(),
+            value,
+        });
+    }
+
+    /// Same as [`TagMap::add_tag`], for a field whose value may not match its type.
+    pub fn add_field(&mut self, field: OptionalField) {
+        match self.0.iter_mut().find(|f| f.tag == field.tag) {
+            Some(existing) => *existing = field,
+            None => self.0.push(field),
+        }
     }
 
     pub fn remove_tag(&mut self, tag: &str) {
-        self.0.remove(tag);
+        self.0.retain(|f| f.tag != tag);
     }
 }
 
@@ -564,7 +593,10 @@ mod tests {
 
         // wrong type
         let e = check_optional_field_tag_context(1, &'H', FieldType::Int, "VN").unwrap_err();
-        assert_eq!(e.code, ParseMessageCode::InvalidOptionalFieldReservedTagType);
+        assert_eq!(
+            e.code,
+            ParseMessageCode::InvalidOptionalFieldReservedTagType
+        );
 
         // wrong record
         let e2 = check_optional_field_tag_context(1, &'S', FieldType::String, "VN").unwrap_err();
@@ -576,8 +608,8 @@ mod tests {
     #[test]
     fn test_parse_optional_field_value_empty() {
         let (opt, errs) = parse_optional_field_value(123, FieldType::String, "");
-        
-        assert!(opt.is_none()); // this is not a valid optional field, so we should get None
+
+        assert_eq!(opt, OptionalFieldValue::String("".into())); // kept, so it can be written back
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].code, ParseMessageCode::OptionalFieldValueEmpty);
         assert_eq!(errs[0].line, 123);
@@ -589,15 +621,15 @@ mod tests {
         assert!(errs.is_empty()); // valid optional field, so no errors
 
         // the value should be Some(Char('X'))
-        match opt.unwrap() {
+        match opt {
             OptionalFieldValue::Char(c) => assert_eq!(c, 'X'),
             _ => panic!("expected Char"),
         }
 
         // this isn't valid, chars must be a single character
         let (opt2, errs2) = parse_optional_field_value(1, FieldType::Char, "XY");
-        assert!(opt2.is_none()); // invalid OF, so None
-        assert_eq!(errs2.len(), 1); 
+        assert_eq!(opt2, OptionalFieldValue::String("XY".into())); // kept as it was written
+        assert_eq!(errs2.len(), 1);
         assert_eq!(
             errs2[0].code,
             ParseMessageCode::OptionalFieldValueTypeMismatch // check if correct error code
@@ -609,15 +641,15 @@ mod tests {
         // valid integer
         let (opt, errs) = parse_optional_field_value(1, FieldType::Int, "123");
         assert!(errs.is_empty());
-        
-        match opt.unwrap() {
+
+        match opt {
             OptionalFieldValue::Int(i) => assert_eq!(i, 123),
             _ => panic!("expected Int"),
         }
 
         // invalid integer
         let (opt2, errs2) = parse_optional_field_value(1, FieldType::Int, "abc");
-        assert!(opt2.is_none());
+        assert_eq!(opt2, OptionalFieldValue::String("abc".into()));
         assert_eq!(
             errs2[0].code,
             ParseMessageCode::OptionalFieldValueTypeMismatch
@@ -629,15 +661,15 @@ mod tests {
         // valid float
         let (opt, errs) = parse_optional_field_value(1, FieldType::Float, "1.23");
         assert!(errs.is_empty());
-        
-        match opt.unwrap() {
-            OptionalFieldValue::Float(f) => assert!((f - 1.23).abs() < 1e-6),
+
+        match opt {
+            OptionalFieldValue::Float(f) => assert_eq!(f, "1.23"),
             _ => panic!("expected Float"),
         }
 
         // invalid float
         let (opt2, errs2) = parse_optional_field_value(1, FieldType::Float, "abc");
-        assert!(opt2.is_none());
+        assert_eq!(opt2, OptionalFieldValue::String("abc".into()));
         assert_eq!(
             errs2[0].code,
             ParseMessageCode::OptionalFieldValueTypeMismatch
@@ -649,7 +681,7 @@ mod tests {
         // valid string
         let (opt_s, errs_s) = parse_optional_field_value(1, FieldType::String, "hello");
         assert!(errs_s.is_empty());
-        match opt_s.unwrap() {
+        match opt_s {
             OptionalFieldValue::String(s) => assert_eq!(s, "hello"),
             _ => panic!("expected String"),
         }
@@ -657,7 +689,7 @@ mod tests {
         // valid JSON
         let (opt_j, errs_j) = parse_optional_field_value(1, FieldType::Json, "{\"a\":1}");
         assert!(errs_j.is_empty());
-        match opt_j.unwrap() {
+        match opt_j {
             OptionalFieldValue::Json(s) => assert_eq!(s, "{\"a\":1}"),
             _ => panic!("expected Json"),
         }
@@ -667,34 +699,50 @@ mod tests {
 
     #[test]
     fn test_parse_optional_field_value_bytearray() {
-        let data = "hi".as_bytes().to_vec();
-        let (opt, errs) = parse_optional_field_value(1, FieldType::ByteArray, "hi");
+        let (opt, errs) = parse_optional_field_value(1, FieldType::ByteArray, "1AE301");
         assert!(errs.is_empty());
-        
-        match opt.unwrap() {
-            OptionalFieldValue::ByteArray(v) => assert_eq!(v, data),
+
+        match opt {
+            OptionalFieldValue::ByteArray(v) => assert_eq!(v, "1AE301"),
             _ => panic!("expected ByteArray"),
         }
     }
 
     #[test]
     fn test_parse_optional_field_value_number_array() {
-        // invalid numberarray
-        let (opt, errs) = parse_optional_field_value(1, FieldType::NumberArray, "1,2.5,foo");
+        let (value, errs) = parse_optional_field_value(1, FieldType::NumberArray, "f,1.50,2");
+        assert!(errs.is_empty());
+        assert_eq!(value.to_string(), "f,1.50,2"); // the number type is kept
+        assert_eq!(
+            Vec::<OptionalFieldNumber>::try_from(&value),
+            Ok(vec![
+                OptionalFieldNumber::Float32(1.5),
+                OptionalFieldNumber::Float32(2.0)
+            ])
+        );
+
+        let (value, errs) = parse_optional_field_value(1, FieldType::NumberArray, "i,1,foo");
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].offender, "foo"); // should report the invalid part
-        
-        // the valid parts should still be parsed
-        if let OptionalFieldValue::NumberArray(arr) = opt.unwrap() {
-            assert_eq!(arr.len(), 2);
-            assert_eq!(arr[0], OptionalFieldNumber::Int32(1));
-            match arr[1] {
-                OptionalFieldNumber::Float32(f) => assert!((f - 2.5).abs() < 1e-6),
-                _ => panic!("expected Float32"),
-            }
-        } else {
-            panic!("expected NumberArray");
-        }
+        assert_eq!(value.to_string(), "i,1,foo");
+    }
+
+    #[test]
+    fn test_fields_are_written_back_as_they_were_read() {
+        let fields = [
+            "KC:i:5000000000", // doesn't fit in an i32
+            "dp:f:12.50",
+            "zz:B:i,1,2",
+            "SH:H:1AE301",
+            "aa:Z:",
+            "bb:i:abc",
+        ];
+        let (parsed, _) = collect_optional_fields(1, "S", &fields);
+        let written: Vec<String> = TagMap::from_vec(parsed)
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        assert_eq!(written, fields);
     }
 
     // tests for parse_optional_field()
@@ -732,8 +780,10 @@ mod tests {
     fn test_parse_optional_field_invalid_type_two_chars() {
         let (opt, errs) = parse_optional_field(1, &'X', "aa:ii:hello");
         // invalid type length
-        assert!(errs.iter()
-                .any(|e| e.code == ParseMessageCode::InvalidOptionalFieldType));
+        assert!(
+            errs.iter()
+                .any(|e| e.code == ParseMessageCode::InvalidOptionalFieldType)
+        );
         // fallback to String, so succeeds with String("hello")
         assert!(opt.is_some());
         let field = opt.unwrap();
@@ -748,7 +798,7 @@ mod tests {
     fn test_parse_optional_field_type_mismatch() {
         // type is int, but value is non-integer, should return an error
         let (opt, errs) = parse_optional_field(1, &'X', "aa:i:xyz");
-        assert!(opt.is_none());
+        assert_eq!(opt.unwrap().to_string(), "aa:i:xyz");
         assert!(
             errs.iter()
                 .any(|e| e.code == ParseMessageCode::OptionalFieldValueTypeMismatch)

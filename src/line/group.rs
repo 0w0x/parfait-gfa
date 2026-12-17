@@ -3,82 +3,60 @@ use crate::errors::ParseMessageCode;
 use crate::gfa::GfaParser;
 use crate::gfa::MissingSegmentOptions;
 use crate::gfa::ParseOptions;
+use crate::line::utils::is_valid_v2_id;
 
-#[derive(Debug, Clone)]
-pub struct GenericGroup {
-    pub name: String,
-    pub members: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GroupType {
-    UnorderedGroup,
-    OrderedGroup,
-}
-
-pub struct GroupParts<'a> {
-    pub group_type: GroupType,
-    pub name: &'a str,
-    pub members: &'a str,
-}
-
-pub fn parse_generic_group(
+/// Reads the ID of a group; `*` means that it doesn't have one.
+pub fn parse_group_name(
     gfa: &mut GfaParser,
-    parts: GroupParts<'_>,
+    name: &str,
+    n: usize,
+    errors: &mut Vec<ParseMessage>,
+) -> Option<String> {
+    if name == "*" {
+        return None;
+    }
+
+    if !is_valid_v2_id(name) {
+        errors.push(ParseMessage::new(n, ParseMessageCode::InvalidID, name.to_owned()));
+        return None;
+    }
+
+    Some(gfa.ensure_name_unique(n, name.to_owned()))
+}
+
+/// Checks that a member exists, reporting it and following `handle_missing_segment` if it doesn't.
+/// Returns false if the whole group should be skipped.
+pub fn check_group_member(
+    gfa: &mut GfaParser,
+    member: &str,
     n: usize,
     options: &ParseOptions,
-) -> (Option<GenericGroup>, Vec<ParseMessage>) {
-        let mut errors = vec![];
+    errors: &mut Vec<ParseMessage>,
+) -> bool {
+    // groups can refer to groups further down the file
+    if gfa.is_name_in_namespace(member) || gfa.declared_groups.contains(member) {
+        return true;
+    }
 
-        let group_type = parts.group_type;
+    errors.push(ParseMessage::new(
+        n,
+        ParseMessageCode::GroupMemberNotFound,
+        member.to_owned(),
+    ));
 
-        let name = if parts.name != "*" {
-            &gfa.ensure_name_unique(n, parts.name.to_string())
-        } else {
-            let group_type_str = if matches!(group_type, GroupType::OrderedGroup) {
-                "O"
-            } else {
-                "U"
-            };
-
-            let new_name = format!("anon_{group_type_str}_{n}");
-            &gfa.ensure_name_unique(n, new_name)
-        };
-
-        let mut members = vec![];
-        let members_str = parts.members.split(" ").collect::<Vec<&str>>();
-
-        // check if every group member exists in the GFA file
-        for member in members_str {
-            let member_name = member.trim_end_matches(['+', '-']);
-            let record_exists = gfa.is_name_in_namespace(member_name);
-
-            if !record_exists {
-                errors.push(ParseMessage::new(
-                    n,
-                    ParseMessageCode::GroupMemberNotFound,
-                    member.to_owned(),
-                ));
-
-                if options.handle_missing_segment == MissingSegmentOptions::HardSkip {
-                    errors.push(ParseMessage::new(
-                        n,
-                        ParseMessageCode::InvalidGroup,
-                        member.to_owned(),
-                    ));
-
-                    return (None, errors);
-                }
-            }
-
-            members.push(member.to_owned());
+    match options.handle_missing_segment {
+        MissingSegmentOptions::CreateGhost => {
+            gfa.create_ghost_segment(member.to_owned());
+            true
         }
-
-        (
-            Some(GenericGroup {
-                name: name.to_string(),
-                members,
-            }),
-            errors,
-        )
+        MissingSegmentOptions::HardSkip => {
+            errors.push(ParseMessage::new(
+                n,
+                ParseMessageCode::InvalidGroup,
+                member.to_owned(),
+            ));
+            false
+        }
+        MissingSegmentOptions::SoftSkip | MissingSegmentOptions::Ignore => true,
+    }
 }

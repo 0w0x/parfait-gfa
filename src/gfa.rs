@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::Write,
+    io::{BufWriter, Write},
     path::PathBuf,
 };
 
@@ -11,9 +11,21 @@ use crate::{
     errors::{ParseMessage, ParseMessageCode, ParseMessageSeverity},
     impl_enum_find_accessors,
     line::{
-        bridge::BridgeType, containment::Containment, edge::Edge, fragment::Fragment, gap::Gap,
-        header::Header, jump::Jump, link::Link, ordered::OrderedGroup, path::Path,
-        record::GfaRecord, segment::Segment, unordered::UnorderedGroup, walk::Walk,
+        bridge::BridgeType,
+        containment::Containment,
+        edge::Edge,
+        fragment::Fragment,
+        gap::Gap,
+        header::Header,
+        jump::Jump,
+        link::Link,
+        ordered::OrderedGroup,
+        other::{OtherLine, OtherLineCollector},
+        path::Path,
+        record::GfaRecord,
+        segment::Segment,
+        unordered::UnorderedGroup,
+        walk::Walk,
     },
 };
 
@@ -29,16 +41,28 @@ pub struct GfaParser {
     pub messages: Vec<ParseMessage>,
     pub tag_names: HashSet<String>,
     pub version: GFAVersion,
-    pub trace: Option<String>,
+    /// Trace point spacing from the header (`TS`)
+    pub trace: Option<i32>,
+    /// Comments, custom lines and lines that couldn't be parsed. [`GfaParser::write_to_file`] writes
+    /// them back as they were.
+    pub other_lines: Vec<OtherLine>,
+
+    /// The text of every line that looked like a record but couldn't be parsed. Unlike
+    /// [`GfaParser::other_lines`], these are always kept.
+    pub unreadable_lines: Vec<String>,
 
     namespace: HashMap<String, u32>,
+    path_namespace: HashMap<String, u32>,
     /// line number -> index into `records` ([`NO_RECORD`] if the line has no record).
     /// Line numbers are dense (file lines, then ghosts/added records), so a `Vec` beats a map.
     records_index: Vec<u32>,
     namespace_index: HashMap<String, usize>,
+    path_index: HashMap<String, usize>,
     /// (start, end, line_no) of every walk with a known range, used to find overlapping walks.
     pub(crate) walk_ranges: HashMap<WalkKey, Vec<(u32, u32, usize)>>,
     max_lines: usize,
+    /// IDs of every group in the file being parsed, as groups can be used before they're defined.
+    pub(crate) declared_groups: HashSet<String>,
 }
 
 impl GfaParser {
@@ -123,19 +147,30 @@ impl GfaParser {
         self.records_index.reserve(line_count + 1);
         self.namespace_index.reserve(raw_lines.len());
 
+        self.version = detect_version(&raw_lines);
+
         // pass 0: parse headers
         // pass 1: parse segments
         // pass 2: parse bridges (links/containments/jumps/gaps/edges/fragments)
         // pass 3: parse trails (paths/walks/groups)
 
         for pass in 0..4 {
+            if pass == 3 {
+                self.declared_groups = raw_lines
+                    .iter()
+                    .filter(|(_, line)| matches!(line.as_bytes(), [b'O' | b'U', b'\t', ..]))
+                    .filter_map(|(_, line)| line.split('\t').nth(1))
+                    .map(str::to_owned)
+                    .collect();
+            }
+
             for &(idx, line) in &raw_lines {
                 if matches!(line.as_bytes(), [] | [b'#', ..]) {
                     continue;
                 }
 
                 let tag = line.as_bytes()[0];
-                
+
                 match pass {
                     0 if tag != b'H' => continue,
                     1 if tag != b'S' => continue,
@@ -169,8 +204,11 @@ impl GfaParser {
                 // or figure out a better way to handle error line numbers/context
                 // my implementation is bad and ugly but it will take forever to refactor properly
 
-                let (parsed_line, errs) =
-                    GfaRecord::parse_line((self, line, idx, options));
+                let (parsed_line, errs) = GfaRecord::parse_line((self, line, idx, options));
+
+                if parsed_line.is_none() {
+                    self.unreadable_lines.push(line.to_owned());
+                }
 
                 self.push_record_and_update_index(parsed_line);
 
@@ -178,13 +216,39 @@ impl GfaParser {
             }
         }
 
-        match self.header() {
-            Some(header) => {
-                if header.line_no != 1 {
+        if options.store_sequences {
+            let mut other_lines = OtherLineCollector::default();
+            for &(line_no, line) in &raw_lines {
+                match self.find_record(line_no) {
+                    Some(record) => other_lines.record(line_no, record.section()),
+                    None => other_lines.keep(line),
+                }
+            }
+            self.other_lines = other_lines.finish();
+        }
+
+        self.declared_groups.clear();
+        self.check_groups();
+
+        let has_version_tag = raw_lines
+            .iter()
+            .any(|(_, line)| declared_version(line).is_some());
+
+        match self.header().map(|h| (h.line_no, h.raw.clone())) {
+            Some((line_no, raw)) => {
+                if !has_version_tag {
                     self.messages.push(ParseMessage::new(
-                        header.line_no,
+                        line_no,
+                        ParseMessageCode::MissingVersionTag,
+                        raw.clone(),
+                    ));
+                }
+
+                if line_no != 1 {
+                    self.messages.push(ParseMessage::new(
+                        line_no,
                         ParseMessageCode::HeaderNotOnFirstLine,
-                        header.raw.clone(),
+                        raw,
                     ));
                 }
             }
@@ -215,38 +279,54 @@ impl GfaParser {
         }
     }
 
-    /// Serialises the GFA records to a file.
+    /// Serialises the GFA records to a file, along with [`GfaParser::other_lines`].
+    ///
+    /// Records are only converted when `version` is a different major version to [`GfaParser::version`].
     pub fn write_to_file(&self, path: &str, version: GFAVersion) -> Result<(), std::io::Error> {
-        let path = PathBuf::from(path);
-        let mut file = File::create(path)?;
+        let mut file = BufWriter::with_capacity(1 << 20, File::create(path)?);
 
-        for pass in 0..4 {
-            for record in &self.records {
-                let record_pass = match record {
-                    GfaRecord::Header(_) => 0,
-                    GfaRecord::Segment(_) => 1,
-                    GfaRecord::Link(_) => 2,
-                    GfaRecord::Jump(_) => 2,
-                    GfaRecord::Containment(_) => 2,
-                    GfaRecord::Fragment(_) => 2,
-                    GfaRecord::Edge(_) => 2,
-                    GfaRecord::Gap(_) => 2,
-                    GfaRecord::Path(_) => 3,
-                    GfaRecord::Walk(_) => 3,
-                    GfaRecord::OrderedGroup(_) => 3,
-                    GfaRecord::UnorderedGroup(_) => 3,
-                };
-                if record_pass != pass {
-                    continue;
-                }
-                let line = record.to_raw_line(version.clone(), self);
-                if line.is_empty() {
-                    continue;
-                }
-                writeln!(file, "{line}")?;
+        let is_converting = (version == GFAVersion::V2) != (self.version == GFAVersion::V2);
+
+        // other lines go above the same record as before, or if it's gone, where its section starts
+        let mut above_record: HashMap<usize, Vec<&str>> = HashMap::new();
+        let mut above_section: [Vec<&str>; OtherLine::END + 1] = Default::default();
+        for line in &self.other_lines {
+            match line.above.filter(|&n| self.record_idx(n).is_some()) {
+                Some(n) => above_record.entry(n).or_default().push(&line.text),
+                None => above_section[line.section].push(&line.text),
             }
         }
-        Ok(())
+
+        for (section, section_lines) in above_section.iter().enumerate() {
+            for line in section_lines {
+                writeln!(file, "{line}")?;
+            }
+
+            for record in self.records.iter().filter(|r| r.section() == section) {
+                for line in above_record.get(&record.line_no()).into_iter().flatten() {
+                    writeln!(file, "{line}")?;
+                }
+
+                let line = match record {
+                    // v2 records in a v1 file (or the other way round) are left as they are
+                    GfaRecord::Edge(_)
+                    | GfaRecord::Gap(_)
+                    | GfaRecord::Fragment(_)
+                    | GfaRecord::OrderedGroup(_)
+                    | GfaRecord::UnorderedGroup(_)
+                        if !is_converting =>
+                    {
+                        record.to_raw_line(GFAVersion::V2, self)
+                    }
+                    _ => record.to_raw_line(version.clone(), self),
+                };
+                if !line.is_empty() {
+                    writeln!(file, "{line}")?;
+                }
+            }
+        }
+
+        file.flush()
     }
 
     /// Parses a raw GFA line and adds it to [`GfaParser::records`]. Returns the line number
@@ -362,10 +442,22 @@ impl GfaParser {
         let from_seg = self.records.get(from)?.as_segment()?;
         let to_seg = self.records.get(to)?.as_segment()?;
 
-        self.find_bridge(from_seg, from_orientation, &to_seg.name, to_orientation, kinds)
-            .or_else(|| {
-                self.find_bridge(to_seg, !to_orientation, &from_seg.name, !from_orientation, kinds)
-            })
+        self.find_bridge(
+            from_seg,
+            from_orientation,
+            &to_seg.name,
+            to_orientation,
+            kinds,
+        )
+        .or_else(|| {
+            self.find_bridge(
+                to_seg,
+                !to_orientation,
+                &from_seg.name,
+                !from_orientation,
+                kinds,
+            )
+        })
     }
 
     /// Finds an outgoing bridge of one of `kinds` that goes exactly from `from` to the segment named `to`
@@ -416,10 +508,7 @@ impl GfaParser {
 
         self.push_record_and_update_index(Some(GfaRecord::Segment(new_seg)));
 
-        self.records
-            .last()
-            .and_then(GfaRecord::as_segment)
-            .unwrap()
+        self.records.last().and_then(GfaRecord::as_segment).unwrap()
     }
 
     /// Creates a new link marked as a ghost, registered on the segments it connects.
@@ -454,35 +543,19 @@ impl GfaParser {
 
         self.push_record_and_update_index(Some(GfaRecord::Link(new_link)));
 
-        self.records
-            .last()
-            .and_then(GfaRecord::as_link)
-            .unwrap()
+        self.records.last().and_then(GfaRecord::as_link).unwrap()
     }
 
     /// Returns a unique name that is guaranteed not to collide with existing names.
     /// Calling this will add that name to the namespace.
     pub fn ensure_name_unique(&mut self, line_no: usize, name: String) -> String {
-        if self.namespace.contains_key(&name) {
-            self.messages.push(ParseMessage::new(
-                line_no,
-                ParseMessageCode::NamespaceCollision,
-                name.to_owned(),
-            ));
+        make_name_unique(&mut self.namespace, &mut self.messages, line_no, name)
+    }
 
-            // increment the occurrence of this name
-            let occurrence = &self.namespace.get(&name).unwrap().clone();
-            self.namespace.insert(name.clone(), occurrence + 1);
-
-            // create a new name using the occurrence
-            let new_name = format!("{}_{}", &name, occurrence + 1);
-            self.namespace.insert(new_name.clone(), 0);
-
-            return new_name;
-        }
-
-        self.namespace.insert(name.clone(), 0);
-        name
+    /// The same as [`GfaParser::ensure_name_unique`], but for paths. Nothing refers to a path by its
+    /// name, so they can share names with other records.
+    pub(crate) fn ensure_path_name_unique(&mut self, line_no: usize, name: String) -> String {
+        make_name_unique(&mut self.path_namespace, &mut self.messages, line_no, name)
     }
 
     /// Checks if a name is in the namespace.
@@ -528,6 +601,37 @@ impl GfaParser {
     }
 }
 
+/// Adds `name` to `namespace`, with a number after it if it's already there.
+fn make_name_unique(
+    namespace: &mut HashMap<String, u32>,
+    messages: &mut Vec<ParseMessage>,
+    line_no: usize,
+    name: String,
+) -> String {
+    let Some(mut occurrence) = namespace.get(&name).copied() else {
+        namespace.insert(name.clone(), 0);
+        return name;
+    };
+
+    messages.push(ParseMessage::new(
+        line_no,
+        ParseMessageCode::NamespaceCollision,
+        name.clone(),
+    ));
+
+    let new_name = loop {
+        occurrence += 1;
+        let new_name = format!("{name}_{occurrence}");
+        if !namespace.contains_key(&new_name) {
+            break new_name;
+        }
+    };
+
+    namespace.insert(name, occurrence);
+    namespace.insert(new_name.clone(), 0);
+    new_name
+}
+
 /// Private helpers for GfaParser.
 impl GfaParser {
     fn push_record_and_update_index(&mut self, parsed_line: Option<GfaRecord>) {
@@ -539,16 +643,18 @@ impl GfaParser {
                         .insert(s.name.clone(), self.records.len());
                 }
                 GfaRecord::Path(p) => {
-                    self.namespace_index
-                        .insert(p.name.clone(), self.records.len());
+                    self.path_index.insert(p.name.clone(), self.records.len());
                 }
-                GfaRecord::UnorderedGroup(ug) => {
+                GfaRecord::Edge(Edge { id: Some(name), .. })
+                | GfaRecord::Gap(Gap { id: Some(name), .. })
+                | GfaRecord::UnorderedGroup(UnorderedGroup {
+                    name: Some(name), ..
+                })
+                | GfaRecord::OrderedGroup(OrderedGroup {
+                    name: Some(name), ..
+                }) => {
                     self.namespace_index
-                        .insert(ug.name.clone(), self.records.len());
-                }
-                GfaRecord::OrderedGroup(og) => {
-                    self.namespace_index
-                        .insert(og.name.clone(), self.records.len());
+                        .insert(name.clone(), self.records.len());
                 }
                 _ => {}
             }
@@ -582,6 +688,82 @@ impl GfaParser {
     fn get_available_line_no(&mut self) -> usize {
         self.max_lines += 1;
         self.max_lines
+    }
+
+    /// Reports unordered groups inside ordered groups, and groups that contain themselves.
+    fn check_groups(&mut self) {
+        // indices of the groups inside each group
+        let mut groups: Vec<usize> = Vec::new();
+        let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut messages = Vec::new();
+
+        for (idx, record) in self.records.iter().enumerate() {
+            let names: Vec<&str> = match record {
+                GfaRecord::OrderedGroup(g) => {
+                    g.members.iter().map(|m| m.reference.as_str()).collect()
+                }
+                GfaRecord::UnorderedGroup(g) => g.members.iter().map(String::as_str).collect(),
+                _ => continue,
+            };
+
+            groups.push(idx);
+
+            for name in names {
+                let Some(&member) = self.namespace_index.get(name) else {
+                    continue;
+                };
+                let is_unordered = matches!(self.records[member], GfaRecord::UnorderedGroup(_));
+
+                if is_unordered && matches!(record, GfaRecord::OrderedGroup(_)) {
+                    messages.push(ParseMessage::new(
+                        record.line_no(),
+                        ParseMessageCode::InvalidGroupMember,
+                        name.to_owned(),
+                    ));
+                }
+
+                if is_unordered || matches!(self.records[member], GfaRecord::OrderedGroup(_)) {
+                    children.entry(idx).or_default().push(member);
+                }
+            }
+        }
+
+        // depth-first search; meeting a group that's still open means that it contains itself
+        let mut is_open: HashMap<usize, bool> = HashMap::new();
+        for group in groups {
+            let mut stack = vec![(group, false)];
+            while let Some((idx, is_done)) = stack.pop() {
+                if is_done {
+                    is_open.insert(idx, false);
+                    continue;
+                }
+
+                match is_open.get(&idx) {
+                    Some(true) => {
+                        messages.push(ParseMessage::new(
+                            self.records[idx].line_no(),
+                            ParseMessageCode::GroupCycle,
+                            String::new(),
+                        ));
+                        continue;
+                    }
+                    Some(false) => continue,
+                    None => {}
+                }
+
+                is_open.insert(idx, true);
+                stack.push((idx, true));
+                stack.extend(
+                    children
+                        .get(&idx)
+                        .into_iter()
+                        .flatten()
+                        .map(|&c| (c, false)),
+                );
+            }
+        }
+
+        self.messages.extend(messages);
     }
 
     fn add_info_errors(&mut self) {
@@ -762,7 +944,7 @@ impl GfaParser {
     }
 
     pub fn find_path_with_name(&mut self, name: &str) -> Option<&mut Path> {
-        let idx = self.namespace_index.get(name);
+        let idx = self.path_index.get(name);
         self.records.get_mut(*idx?).and_then(GfaRecord::as_mut_path)
     }
 
@@ -843,7 +1025,8 @@ pub struct ParseOptions {
     /// Store the raw lines of the GFA file in each record.
     /// This is only useful for debugging/error reporting.
     pub store_raw_lines: bool,
-    /// Store segment sequences in memory. When [false], sequences will
+    /// Store segment sequences and [`GfaParser::other_lines`] in memory, so that the file can be
+    /// written back. When [false], sequences will
     /// be replaced with `*` and an `LN` tag will be added if one does not exist.
     pub store_sequences: bool,
     /// When [true], if the path overlap column is omitted, the parser will use
@@ -873,6 +1056,48 @@ impl Default for ParseOptions {
     }
 }
 
+/// The version that a header line declares, if it is supported.
+fn declared_version(line: &str) -> Option<GFAVersion> {
+    if !line.starts_with("H\t") {
+        return None;
+    }
+
+    let version = line.split('\t').find_map(|f| f.strip_prefix("VN:Z:"))?;
+    Some(GFAVersion::from(version.to_string())).filter(|v| *v != GFAVersion::Unknown)
+}
+
+/// Finds the version of a file from its headers. The version tag is optional in v2 (and often left
+/// out of v1 files), so otherwise it comes from which records there are.
+fn detect_version(lines: &[(usize, &str)]) -> GFAVersion {
+    if let Some(version) = lines.iter().find_map(|(_, line)| declared_version(line)) {
+        return version;
+    }
+
+    let mut version = GFAVersion::V1;
+
+    for (_, line) in lines {
+        match line.as_bytes() {
+            // v2 segments have a length before their sequence, which settles it for the whole file
+            [b'S', b'\t', ..] => {
+                let mut columns = line.split('\t').skip(2);
+                let length = columns.next().unwrap_or_default();
+                let sequence = columns.next().unwrap_or_default();
+                let is_tag = matches!(sequence.as_bytes(), [_, _, b':', _, b':', ..]);
+
+                if length.parse::<u32>().is_ok() && !sequence.is_empty() && !is_tag {
+                    return GFAVersion::V2;
+                }
+                // keep looking, as walks and jumps tell the v1 versions apart
+            }
+            [b'J', b'\t', ..] => version = GFAVersion::V1_2,
+            [b'W', b'\t', ..] if version == GFAVersion::V1 => version = GFAVersion::V1_1,
+            _ => {}
+        }
+    }
+
+    version
+}
+
 /// GFA file format version.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum GFAVersion {
@@ -887,10 +1112,10 @@ pub enum GFAVersion {
 impl From<String> for GFAVersion {
     fn from(val: String) -> Self {
         match val.as_str() {
-            "1.0" => GFAVersion::V1,
+            "1" | "1.0" => GFAVersion::V1,
             "1.1" => GFAVersion::V1_1,
             "1.2" => GFAVersion::V1_2,
-            "2.0" => GFAVersion::V2,
+            "2" | "2.0" => GFAVersion::V2,
             _ => GFAVersion::Unknown,
         }
     }

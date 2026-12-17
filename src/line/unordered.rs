@@ -2,9 +2,8 @@ use crate::errors::ParseMessage;
 use crate::gfa::GFAVersion;
 use crate::gfa::GfaParser;
 use crate::gfa::ParseOptions;
-use crate::line::group::parse_generic_group;
-use crate::line::group::GroupParts;
-use crate::line::group::GroupType;
+use crate::line::group::check_group_member;
+use crate::line::group::parse_group_name;
 use crate::line::utils::build_gfa_line;
 use crate::optional_field::TagMap;
 
@@ -14,7 +13,8 @@ pub struct UnorderedGroup {
     pub raw: String,
     pub tags: TagMap,
 
-    pub name: String,
+    /// None if the group is anonymous (`*`)
+    pub name: Option<String>,
     pub members: Vec<String>,
 }
 
@@ -31,31 +31,26 @@ impl UnorderedGroup {
             &ParseOptions,
         ),
     ) -> (Option<Self>, Vec<ParseMessage>) {
-        let (unordered_as_group, errors) = parse_generic_group(
-            gfa,
-            GroupParts {
-                group_type: GroupType::UnorderedGroup,
-                name: parts[1],
-                members: parts[2],
-            },
-            n,
-            options,
-        );
+        let mut errors = vec![];
+        let name = parse_group_name(gfa, parts[1], n, &mut errors);
 
-        if unordered_as_group.is_none() {
-            return (None, errors);
+        let mut members = vec![];
+        for member in parts[2].split_ascii_whitespace() {
+            if !check_group_member(gfa, member, n, options, &mut errors) {
+                return (None, errors);
+            }
+
+            members.push(member.to_owned());
         }
-
-        let unordered = unordered_as_group.unwrap();
 
         (
             Some(Self {
                 line_no: n,
                 raw: raw.to_owned(),
-                tags: map.clone(),
+                tags: std::mem::take(map),
 
-                name: unordered.name,
-                members: unordered.members,
+                name,
+                members,
             }),
             errors,
         )
@@ -74,24 +69,7 @@ impl UnorderedGroup {
     }
 
     fn to_raw_line_v2(&self) -> String {
-        let members_str = self.members.join(" ");
-        let parts = vec![self.name.as_str(), members_str.as_str()];
-        
-        build_gfa_line('U', &parts, &self.tags)
-    }
-
-    pub fn derive_group(&self, _: &GfaParser) -> Vec<String> {
-        let members = vec![];
-
-        // TODO: implement unordered group expansion
-        // logic is basically just:
-        // - store all members in a set
-        // - iterate over the set and for each member, check against all the other members
-        //   - find everything in between the two members
-        //   - i.e. two segments is everything in between them
-
-        // my naive implementation would be O(forever) so i'm not going to bother until someone requests it
-
-        members
+        let name = self.name.as_deref().unwrap_or("*");
+        build_gfa_line('U', &[name, &self.members.join(" ")], &self.tags)
     }
 }
