@@ -206,6 +206,12 @@ impl Walk {
                 continue;
             }
 
+            // a step to a segment that isn't in the file can't have a link, which has already been reported
+            let has_ghost = [from_segment, segment].into_iter().flatten().any(|idx| gfa.is_ghost(idx));
+            if has_ghost && options.handle_missing_bridge != MissingBridgeOptions::HardSkip {
+                continue;
+            }
+
             // check that a link (or gap) connects the last two walk steps
             let bridge = match (from_segment, segment) {
                 (Some(from), Some(to)) => gfa.find_step_bridge(

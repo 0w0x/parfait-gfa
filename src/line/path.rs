@@ -59,7 +59,7 @@ impl Path {
 
         let name = gfa.ensure_path_name_unique(n, parts[1].to_string());
 
-        let steps_str = parts[2].split([',', ';']).collect::<Vec<&str>>();
+        let steps_str = split_steps(parts[2], gfa);
         let mut overlaps_str = parts[3].split(",").collect::<Vec<&str>>();
 
         let mut steps: Vec<Step> = Vec::with_capacity(steps_str.len());
@@ -157,8 +157,14 @@ impl Path {
 
             let curr_step = graph_segment.map(|idx| (idx, orientation));
 
-            // check that a link (or jump) connects this step to the previous one
-            if let (Some((prev_idx, prev_orientation)), Some(curr_idx)) = (prev_step, graph_segment) {
+            // check that a link (or jump) connects this step to the previous one. a step to a segment
+            // that isn't in the file can't have one, which has already been reported
+            let linkable = |idx: usize| {
+                options.handle_missing_bridge == MissingBridgeOptions::HardSkip || !gfa.is_ghost(idx)
+            };
+            let both = prev_step.zip(graph_segment).filter(|&((prev_idx, _), idx)| linkable(prev_idx) && linkable(idx));
+
+            if let Some(((prev_idx, prev_orientation), curr_idx)) = both {
                 let kinds = [BridgeType::Link, BridgeType::Jump];
 
                 let found_link = gfa
@@ -313,6 +319,43 @@ impl Path {
 
         build_gfa_line('P', &[name, &steps, &overlaps], &self.tags)
     }
+}
+
+/// Splits a path into its steps. Names can have commas and semicolons in them, so only the ones after
+/// an orientation separate steps.
+fn split_steps<'a>(steps: &'a str, gfa: &GfaParser) -> Vec<&'a str> {
+    let is_separator = |b: u8| b == b',' || b == b';';
+    let bytes = steps.as_bytes();
+
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut has_inner_separator = false;
+
+    for end in 0..=bytes.len() {
+        if end < bytes.len() {
+            if !is_separator(bytes[end]) {
+                continue;
+            }
+            if end == start || !matches!(bytes[end - 1], b'+' | b'-') {
+                has_inner_separator = true;
+                continue;
+            }
+        }
+
+        let step = &steps[start..end];
+        // it could also be a few steps that are missing their orientation
+        let name = step.strip_suffix(['+', '-']).unwrap_or(step);
+        if has_inner_separator && gfa.segment_idx_with_name(name).is_none() {
+            result.extend(step.split([',', ';']));
+        } else {
+            result.push(step);
+        }
+
+        start = end + 1;
+        has_inner_separator = false;
+    }
+
+    result
 }
 
 /// Whether two steps are only connected by a jump, which v1.2 paths write as `a+;b+`.

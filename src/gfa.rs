@@ -279,13 +279,31 @@ impl GfaParser {
         }
     }
 
-    /// Serialises the GFA records to a file, along with [`GfaParser::other_lines`].
+    /// The line for a record in a file of the given version. v2 records in a v1 file (or the other
+    /// way round) are left as they are, unless the whole file is being converted.
+    fn raw_line(&self, record: &GfaRecord, version: &GFAVersion) -> String {
+        let is_converting = (*version == GFAVersion::V2) != (self.version == GFAVersion::V2);
+
+        match record {
+            GfaRecord::Edge(_)
+            | GfaRecord::Gap(_)
+            | GfaRecord::Fragment(_)
+            | GfaRecord::OrderedGroup(_)
+            | GfaRecord::UnorderedGroup(_)
+                if !is_converting =>
+            {
+                record.to_raw_line(GFAVersion::V2, self)
+            }
+            _ => record.to_raw_line(version.clone(), self),
+        }
+    }
+
+    /// Serialises the GFA records to a file, along with [`GfaParser::other_lines`]. Ghosts are left
+    /// out, as they were never in it.
     ///
     /// Records are only converted when `version` is a different major version to [`GfaParser::version`].
     pub fn write_to_file(&self, path: &str, version: GFAVersion) -> Result<(), std::io::Error> {
         let mut file = BufWriter::with_capacity(1 << 20, File::create(path)?);
-
-        let is_converting = (version == GFAVersion::V2) != (self.version == GFAVersion::V2);
 
         // other lines go above the same record as before, or if it's gone, where its section starts
         let mut above_record: HashMap<usize, Vec<&str>> = HashMap::new();
@@ -302,24 +320,16 @@ impl GfaParser {
                 writeln!(file, "{line}")?;
             }
 
-            for record in self.records.iter().filter(|r| r.section() == section) {
+            let records = self
+                .records
+                .iter()
+                .filter(|r| r.section() == section && !r.is_ghost());
+            for record in records {
                 for line in above_record.get(&record.line_no()).into_iter().flatten() {
                     writeln!(file, "{line}")?;
                 }
 
-                let line = match record {
-                    // v2 records in a v1 file (or the other way round) are left as they are
-                    GfaRecord::Edge(_)
-                    | GfaRecord::Gap(_)
-                    | GfaRecord::Fragment(_)
-                    | GfaRecord::OrderedGroup(_)
-                    | GfaRecord::UnorderedGroup(_)
-                        if !is_converting =>
-                    {
-                        record.to_raw_line(GFAVersion::V2, self)
-                    }
-                    _ => record.to_raw_line(version.clone(), self),
-                };
+                let line = self.raw_line(record, &version);
                 if !line.is_empty() {
                     writeln!(file, "{line}")?;
                 }
@@ -405,8 +415,50 @@ impl GfaParser {
             _ => self.version.clone(),
         };
 
-        let line = draft.to_raw_line(version, self);
+        let line = self.raw_line(&draft, &version);
         self.add_line(&line, options)
+    }
+
+    /// Adds a record exactly as it is, without correcting any mistakes. This will return an error if
+    /// the record would have to change, such as when its name is invalid or already taken.
+    ///
+    /// Records are added by writing them as a line of GFA and parsing that line. The parser corrects
+    /// mistakes instead of failing (e.g. if there's already a segment called `a`, a second one
+    /// becomes `a_1`). This can be helpful when opening a file, but when saving one, it means that
+    /// some of the file's data will change silently.
+    ///
+    /// The changed record isn't removed, so avoid writing the file after an error.
+    pub fn add_record_exact(
+        &mut self,
+        record: GfaRecord,
+        options: &ParseOptions,
+    ) -> Result<usize, Vec<ParseMessage>> {
+        let line_before = self.raw_line(&record, &self.version);
+        let changed =
+            |line: String| vec![ParseMessage::new(0, ParseMessageCode::InvalidLine, line)];
+
+        // a line break in a value would split the record over two lines of the file
+        if line_before.contains(['\n', '\r']) {
+            return Err(changed(line_before));
+        }
+
+        let message_count = self.messages.len();
+        let line_no = self.add_line(&line_before, options)?;
+        let line_after = self
+            .find_record(line_no)
+            .map(|r| self.raw_line(r, &self.version));
+
+        if line_after.as_ref() == Some(&line_before) {
+            return Ok(line_no);
+        }
+
+        // the parser reports most of what it changes
+        let messages = self.messages.split_off(message_count);
+        Err(if messages.is_empty() {
+            changed(line_before)
+        } else {
+            messages
+        })
     }
 
     /// Returns the total length of all segments in the GFA file.
@@ -509,6 +561,11 @@ impl GfaParser {
         self.push_record_and_update_index(Some(GfaRecord::Segment(new_seg)));
 
         self.records.last().and_then(GfaRecord::as_segment).unwrap()
+    }
+
+    /// Whether the record at an index of [`GfaParser::records`] is a ghost.
+    pub(crate) fn is_ghost(&self, idx: usize) -> bool {
+        self.records[idx].is_ghost()
     }
 
     /// Creates a new link marked as a ghost, registered on the segments it connects.
@@ -997,7 +1054,7 @@ impl std::fmt::Display for MissingSegmentOptions {
 /// Behaviour when a referenced bridge (including implicit references, such as a link between two path steps) does not exist in [GfaParser::records].
 #[derive(Debug, Default, PartialEq, Eq, Clone, ValueEnum)]
 pub enum MissingBridgeOptions {
-    /// Create a ghost link to satisfy the path step.
+    /// Create a ghost link to satisfy the path step, if both of its segments are in the file.
     #[default]
     CreateGhostLink,
     /// Skip the path/walk/group entirely.

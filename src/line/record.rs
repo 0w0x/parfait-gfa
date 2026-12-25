@@ -147,6 +147,16 @@ impl GfaRecord {
         (record, record_errors)
     }
 
+    /// Whether the parser made this up for something that refers to a segment or link that isn't in
+    /// the file. Ghosts are never written.
+    pub fn is_ghost(&self) -> bool {
+        match self {
+            GfaRecord::Segment(r) => r.tags.has_flag("ghost"),
+            GfaRecord::Link(r) => r.tags.has_flag("ghost"),
+            _ => false,
+        }
+    }
+
     /// The part of the file that this record is written to: headers, segments, bridges, then trails.
     pub fn section(&self) -> usize {
         match self {

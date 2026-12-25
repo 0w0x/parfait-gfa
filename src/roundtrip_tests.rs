@@ -196,3 +196,88 @@ fn length_is_known_without_a_stored_sequence() {
     assert_eq!(segments, [(4, false), (9, true), (4, false)]);
     assert_eq!(gfa.unreadable_lines, ["P\tbad"]);
 }
+
+/// The options that parfait opens files with, which make ghosts for anything that's missing.
+fn parse_with_ghosts(test: &str, text: &str) -> GfaParser {
+    let path = std::env::temp_dir().join(format!("parfait-gfa-{}-{test}.gfa", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    let mut gfa = GfaParser::new();
+    let options = ParseOptions { substitute_path_overlaps: false, ..ParseOptions::default() };
+    gfa.parse(&path, &options).unwrap();
+    std::fs::remove_file(path).unwrap();
+    gfa
+}
+
+#[test]
+fn ghosts_are_not_written() {
+    let text = "\
+H\tVN:Z:1.2
+S\ta\tACGT
+S\tb\tACGT
+L\ta\t+\tgone\t+\t0M
+L\tself\t+\tself\t-\t0M
+J\tself2\t+\tself2\t+\t10
+P\tp\ta+,x-,y+,b+,a+\t*
+W\ts\t1\tc\t0\t4\t>a>x>y<gone>b
+";
+    let gfa = parse_with_ghosts("ghosts", text);
+
+    // a+ -> b+ is the only pair of steps where there's something to join: the rest go through ghosts
+    let ghost_links: Vec<_> = gfa.links().filter(|l| l.tags.has_flag("ghost")).collect();
+    assert_eq!(ghost_links.len(), 1);
+    assert_eq!((ghost_links[0].from_segment.as_str(), ghost_links[0].to_segment.as_str()), ("b", "a"));
+
+    // both ends of a link to itself are the same ghost
+    let ghosts: Vec<_> = gfa.segments().filter(|s| s.tags.has_flag("ghost")).map(|s| s.name.as_str()).collect();
+    assert_eq!(ghosts, ["gone", "self", "self2", "x", "y"]);
+
+    assert_eq!(write("ghosts", &gfa), text);
+}
+
+#[test]
+fn names_with_separators_are_unchanged() {
+    let text = "\
+H\tVN:Z:1.2
+S\ta,b\tACGT
+S\tc;d\tACGT
+S\te+\tACGT
+P\tp\ta,b+,c;d-,e++\t*
+";
+    let gfa = assert_unchanged("separators", text);
+    assert_eq!(gfa.paths().next().unwrap().steps.len(), 3);
+
+    // steps without an orientation are still read one by one
+    let gfa = parse("no-orientation", "S\ts1\tACGT\nS\ts2\tACGT\nP\tp\ts1,s2,s1+\t*\n");
+    assert_eq!(gfa.paths().next().unwrap().steps.len(), 3);
+}
+
+#[test]
+fn records_that_would_change_are_refused() {
+    use crate::line::{path::{Path, Step}, record::GfaRecord, segment::Segment, walk::Walk};
+
+    let options = ParseOptions { handle_missing_segment: MissingSegmentOptions::Ignore, handle_missing_bridge: MissingBridgeOptions::Ignore, ..ParseOptions::default() };
+    let graph = |name: &str| {
+        let mut gfa = GfaParser::new();
+        gfa.add_line("H\tVN:Z:1.1", &options).unwrap();
+        gfa.add_line(&format!("S\t{name}\tACGT"), &options).unwrap();
+        gfa
+    };
+    let step = || vec![Step { segment_id: 2, orientation: true }];
+    let segment = |name: &str| GfaRecord::Segment(Segment { name: name.into(), sequence: "AC".into(), ..Segment::default() });
+    let path = |name: &str| GfaRecord::Path(Path { name: name.into(), steps: step(), ..Path::default() });
+    let walk = |sample: &str| GfaRecord::Walk(Walk { sample_id: sample.into(), seq_id: "c".into(), walk: step(), ..Walk::default() });
+
+    assert!(graph("a").add_record_exact(segment("b"), &options).is_ok());
+    assert!(graph("a").add_record_exact(path("a"), &options).is_ok());
+    assert!(graph("a").add_record_exact(walk("s"), &options).is_ok());
+
+    let refused = |name: &str, record: GfaRecord| graph(name).add_record_exact(record, &options).unwrap_err()[0].code.clone();
+    assert_eq!(refused("a", segment("a")), NamespaceCollision);
+    assert_eq!(refused("a", segment("my name")), InvalidID);
+    assert_eq!(refused("a", path("my path")), InvalidID);
+    refused("a", segment("b\tc"));
+    refused("a", segment("b\nc"));
+    refused("a", walk("s\tt"));
+    // walks can't have names with > or < in them
+    refused("a>b", walk("s"));
+}

@@ -92,7 +92,9 @@ pub fn parse_generic_bridge(
                     from_segment = g.name.clone();
                 }
 
-                if p_to_segment_none {
+                if p_to_segment_none && parts.to_segment == parts.from_segment {
+                    to_segment = from_segment.clone();
+                } else if p_to_segment_none {
                     let g = &gfa.create_ghost_segment(to_segment.to_owned());
                     to_segment = g.name.clone();
                 }
